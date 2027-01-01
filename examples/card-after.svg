@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320">
+  <rect width="640" height="320" fill="#f1f5f9"/>
+  <rect x="120" y="56" width="400" height="208" rx="16" fill="#16a34a"/>
+  <rect x="148" y="84" width="110" height="24" rx="12" fill="#15803d"/>
+  <text x="203" y="100" font-family="sans-serif" font-size="12" font-weight="600" fill="#dcfce7" text-anchor="middle">AFTER · GREEN</text>
+  <text x="148" y="148" font-family="sans-serif" font-size="24" font-weight="700" fill="#ffffff">Team Tasks Card</text>
+  <text x="148" y="178" font-family="sans-serif" font-size="15" fill="#dcfce7">4 active tasks · 1 blocked on sign-off</text>
+  <rect x="148" y="206" width="128" height="36" rx="8" fill="#ffffff"/>
+  <text x="212" y="229" font-family="sans-serif" font-size="13" font-weight="600" fill="#15803d" text-anchor="middle">View Tasks</text>
+</svg>

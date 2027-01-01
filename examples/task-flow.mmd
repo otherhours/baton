@@ -1,0 +1,26 @@
+sequenceDiagram
+  autonumber
+  actor User
+  participant Board as TaskBoard
+  participant Hook as useTasks
+  participant API as tasks.ts
+
+  User->>Board: Type search query
+  Board->>Hook: useTasks(filter.query)
+  Hook->>API: searchTasks(query)
+  Note over Hook,API: No AbortController or request id guard yet
+  API-->>Hook: Filtered Task[]
+  Hook-->>Board: Render visibleTasks
+
+  User->>Board: Select rows and click Mark done
+  Board->>Hook: bulkChangeStatus(selectedIds, "done")
+  Hook->>Hook: Snapshot tasks & apply optimistic update
+  Hook->>API: bulkUpdateStatus(ids, "done")
+  alt Validation passes
+    API-->>Hook: Updated Task[]
+    Hook-->>Board: Merge updated rows
+  else Task t-104 rejected
+    API-->>Hook: Error
+    Hook->>Hook: Restore captured snapshot
+    Hook-->>Board: Show error alert
+  end
