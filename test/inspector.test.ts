@@ -783,7 +783,15 @@ describe("inspector.js in Node vm sandbox", () => {
     // Capture password input via successful fetch
     const sbOk = createInspectorSandbox();
     sbOk.run();
-    const pwd = sbOk.body.appendChild(new MockElement("input", { type: "password", value: "hunter2" }));
+    const pwd = sbOk.body.appendChild(
+      new MockElement("input", {
+        type: "password",
+        value: "hunter2",
+        "aria-label": "Secret Password hunter2",
+        "aria-description": "hidden token",
+        title: "hunter2",
+      }),
+    );
     pwd.innerText = "hunter2";
 
     sbOk.fireDoc("keydown", { altKey: true, shiftKey: true, code: "KeyC", target: sbOk.body });
@@ -795,6 +803,8 @@ describe("inspector.js in Node vm sandbox", () => {
     const pwdPayload = JSON.parse(sbOk.fetchCalls[0].init!.body!);
     assert.equal(pwdPayload.dom.textSnippet, "[redacted]");
     assert.equal(pwdPayload.dom.elementHtml, "<input>[redacted]</input>");
+    assert.equal(pwdPayload.dom.accessibleName, undefined);
+    assert.equal(pwdPayload.dom.ariaAttributes, undefined);
 
     // Also verify descendant of [data-private] is redacted
     const privWrap = sbOk.body.appendChild(new MockElement("div", { "data-private": "" }));

@@ -11,7 +11,7 @@ export function esc(value) {
     .replace(/'/g, "&#39;");
 }
 
-function safeHref(raw, sessionId) {
+export function safeHref(raw, sessionId) {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) return "";
   // Block ASCII control characters to prevent java\tscript: / java\nscript: bypasses.

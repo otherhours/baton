@@ -487,6 +487,7 @@ describe("UI renderers — walkthrough, plan, tray, diff, visual", () => {
       renderComposer: () => `<div class="inline-plan-composer"></div>`,
     });
     assertNoRawXss(root.innerHTML, "plan populated");
+    assert.equal(root.innerHTML.includes("javascript:alert(1)"), false);
     assert.match(root.innerHTML, /1 note/);
     assert.match(root.innerHTML, /class="inline-plan-composer"/);
     assert.match(root.innerHTML, /type="checkbox"/);

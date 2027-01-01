@@ -323,7 +323,7 @@ export async function handleSessionApi(
       sendJson(
         res,
         400,
-        { error: "Required: surface (diff|plan|dom|walkthrough), target, anchor, comment" },
+        { error: "Required: surface (diff|plan|diagram|dom|walkthrough), target, anchor, comment" },
         corsOrigin,
       );
       return;

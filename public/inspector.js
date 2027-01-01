@@ -428,12 +428,14 @@
     }
     const textRaw = sensitive ? "[redacted]" : (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
     const ariaAttributes = {};
-    for (const attr of [...(el.attributes || [])]) {
-      if (attr.name.startsWith("aria-") && Object.keys(ariaAttributes).length < 12) {
-        ariaAttributes[attr.name] = String(attr.value).slice(0, 80);
+    if (!sensitive) {
+      for (const attr of [...(el.attributes || [])]) {
+        if (attr.name.startsWith("aria-") && Object.keys(ariaAttributes).length < 12) {
+          ariaAttributes[attr.name] = String(attr.value).slice(0, 80);
+        }
       }
     }
-    const labelledBy = el.getAttribute("aria-labelledby");
+    const labelledBy = sensitive ? null : el.getAttribute("aria-labelledby");
     const labelledByText = labelledBy
       ? labelledBy
           .split(/\s+/)
@@ -441,15 +443,19 @@
           .filter(Boolean)
           .join(" ")
       : "";
-    const assocLabel = el.id ? document.querySelector(`label[for="${cssEscape(el.id)}"]`)?.textContent?.trim() || "" : "";
-    const computedAccessibleName =
-      el.getAttribute("aria-label") ||
-      labelledByText ||
-      assocLabel ||
-      el.getAttribute("alt") ||
-      el.getAttribute("title") ||
-      (sensitive ? undefined : textRaw.slice(0, 120)) ||
-      undefined;
+    const assocLabel =
+      !sensitive && el.id
+        ? document.querySelector(`label[for="${cssEscape(el.id)}"]`)?.textContent?.trim() || ""
+        : "";
+    const computedAccessibleName = sensitive
+      ? undefined
+      : el.getAttribute("aria-label") ||
+        labelledByText ||
+        assocLabel ||
+        el.getAttribute("alt") ||
+        el.getAttribute("title") ||
+        textRaw.slice(0, 120) ||
+        undefined;
     const route = currentRoute();
     return {
       url: `${targetOrigin}${route}`,

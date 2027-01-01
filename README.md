@@ -147,16 +147,17 @@ baton stays strictly loopback-only and stores its owner-only (`0600`) runtime di
 | `src/summary.ts` | JSON/MD walkthrough loader, diff-derived fallback, and resolutions validator |
 | `src/store.ts` | Externalized session store (`BATON_DATA_DIR`), atomic writes, round snapshots, hashed assets |
 | `src/proxy.ts` | Loopback-only reverse proxy with WebSocket upgrade piping and HTML inspector injection |
-| `src/server.ts` | Multi-session HTTP + SSE server (`/api/sessions/:id/*` + legacy aliases) |
+| `src/server.ts` | Multi-session HTTP + SSE server entry (`/api/sessions/:id/*` + legacy aliases) |
+| `src/server/` | Extracted server modules (`types.ts`, `http.ts`, `snapshot.ts`, `rounds.ts`, `sessions.ts`, `routes.ts`) |
 | `src/baton.ts` | CLI launcher (`node:util` `parseArgs`, daemon reuse, stderr URL, stdout JSON/prompt) |
 | `baton.ts` / `server.ts` | Root compatibility wrappers re-exporting `src/baton.ts` and `src/server.ts` |
 | `ide-adapter-example.ts` | Sample two-way IDE/ADE gutter adapter using REST + SSE |
 | `baton-skill/` | Agent skill definition (`SKILL.md`) for `/baton` multi-round workflows |
-| `public/` | Modular zero-build browser UI (`app.js`, `markdown.js`, `renderers/*.js`, `inspector.js`) |
+| `public/` | Modular zero-build browser UI (`app.js`, `state.js`, `api.js`, `drafts.js`, `liveFrame.js`, `sse.js`, `views.js`, `actions.js`, `markdown.js`, `renderers/*.js`, `inspector.js`) |
 | `assets/` | Brand mark (`icon.svg`, `icon.png`) and README/GitHub social banner (`social-preview.svg`, `social-preview.png`) |
 | `examples/` | Sample card SVGs, Markdown plan, walkthrough summary, and round-2 verdicts |
 | `docs/editor-adapter-protocol.md` | Two-way IDE/ADE gutter sync contract |
-| `test/` | Built-in `node:test` unit, store, proxy, and end-to-end server tests |
+| `test/` | Built-in `node:test` unit, store, proxy, markdown, UI smoke, inspector, frontend state, and end-to-end server tests |
 
 ## When to use baton vs Plannotator
 

@@ -206,7 +206,7 @@ document.addEventListener(
 document.addEventListener("input", (event) => {
   if (event.target.id === "visual-slider") {
     ui.sliderPct = Number.parseInt(event.target.value, 10);
-    applySliderVisuals(ui.sliderPct);
+    applySliderVisuals(ui.sliderPct, { scoped: true });
     return;
   }
   if (isReadOnly()) return;
