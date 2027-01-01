@@ -1,0 +1,32 @@
+{
+  "headline": "Switched the Team Tasks card from blue to green and added bulk status rollback handling.",
+  "changes": [
+    {
+      "id": "C1",
+      "title": "Updated card surface palette to green",
+      "intent": "Match the approved status design token without changing card spacing or typography.",
+      "files": [
+        { "path": "examples/card-after.svg", "lines": "1-10" }
+      ],
+      "verification": [
+        { "kind": "visual", "label": "Before/after SVG comparison", "status": "pass", "ref": "examples/card-after.svg" }
+      ],
+      "uncertainty": "Verify text contrast on the light-green badge in bright sunlight or small viewports."
+    },
+    {
+      "id": "C2",
+      "title": "Drafted bulk actions plan with 3 open decisions",
+      "intent": "Capture filter-selection behavior, partial failure policy, and CSV columns before writing API code.",
+      "files": [
+        { "path": "examples/plan-bulk-actions.md", "lines": "1-55" }
+      ],
+      "verification": [
+        { "kind": "manual", "label": "Needs answers to Q1-Q3", "status": "pending" }
+      ]
+    }
+  ],
+  "risks": [
+    "No cancellation guard on search yet; tracked in phase 2 of the plan."
+  ],
+  "nextAction": "Check the card contrast in Visual & Live App, then answer Q1-Q3 in Plan & Questions."
+}

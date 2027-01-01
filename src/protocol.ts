@@ -1,0 +1,505 @@
+export type ReviewSurface = "diff" | "plan" | "diagram" | "dom" | "walkthrough";
+
+export type DecisionKind = "approved" | "annotated" | "dismissed";
+
+export type SessionPhase = "reviewing" | "working" | "approved" | "dismissed";
+
+export type AnnotationStatus =
+  | "open"
+  | "addressed"
+  | "disputed"
+  | "deferred"
+  | "accepted"
+  | "reopened";
+
+export type ResolutionVerdict = "fixed" | "disputed" | "deferred" | "question";
+
+export type QuestionKind = "single" | "multi" | "text";
+
+export interface ReviewVerification {
+  kind: "test" | "visual" | "live" | "manual";
+  label: string;
+  status: "pass" | "fail" | "pending" | "skipped";
+  ref?: string;
+}
+
+export interface WalkthroughChange {
+  id: string;
+  title: string;
+  intent: string;
+  files: Array<{ path: string; lines?: string }>;
+  verification: ReviewVerification[];
+  uncertainty?: string;
+}
+
+export interface ReviewSummary {
+  source: "agent" | "derived";
+  headline: string;
+  changes: WalkthroughChange[];
+  risks: string[];
+  nextAction?: string;
+}
+
+export interface DomAnchor {
+  url: string;
+  route: string;
+  viewport: { width: number; height: number; devicePixelRatio: number };
+  scrollOffset: { x: number; y: number };
+  selector: string;
+  fallbackSelectors: string[];
+  tagName: string;
+  role?: string;
+  accessibleName?: string;
+  textSnippet?: string;
+  testId?: string;
+  componentHint?: string;
+  boundingBox: { x: number; y: number; width: number; height: number };
+  computedStyles: Record<string, string>;
+  elementHtml: string;
+  cropDataUrl?: string;
+}
+
+export interface ReviewAnnotation {
+  id: string;
+  roundCreated: number;
+  surface: ReviewSurface;
+  target: string;
+  anchor: string;
+  side?: "old" | "new";
+  xPct?: number;
+  yPct?: number;
+  dom?: DomAnchor;
+  comment: string;
+  source: "ide-adapter" | "webview" | "inspector" | "agent";
+  status: AnnotationStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AnnotationResolution {
+  annotationId: string;
+  verdict: ResolutionVerdict;
+  explanation: string;
+  evidence?: {
+    kind: "diff" | "command" | "dom" | "visual";
+    ref: string;
+    note?: string;
+  };
+  resolvedInRound: number;
+  updatedAt: string;
+}
+
+export interface RoundFileDelta {
+  path: string;
+  status: "added" | "modified" | "removed" | "unchanged";
+  addedLines: number;
+  removedLines: number;
+  patchDelta: string;
+}
+
+export interface RoundDelta {
+  fromRound: number;
+  filesChangedSinceLastRound: RoundFileDelta[];
+  resolvedCount: number;
+  disputedCount: number;
+  reopenedCount: number;
+  newAnnotationCount: number;
+  carriedOverAnnotationIds: string[];
+  previousPatchTruncated?: boolean;
+}
+
+export interface VisualArtifact {
+  label: string;
+  beforeUrl?: string;
+  afterUrl?: string;
+  beforeHash?: string;
+  afterHash?: string;
+  appUrl?: string;
+  proxyUrl?: string;
+  proxyError?: string;
+  snippetUrl?: string;
+  liveMode?: "iframe" | "tab" | "snippet";
+}
+
+export interface DiagramArtifact {
+  path: string;
+  content: string;
+}
+
+export interface QuestionImage {
+  alt: string;
+  src: string;
+  resolvedUrl?: string;
+}
+
+export interface QuestionChoice {
+  label: string;
+  detail?: string;
+  recommended: boolean;
+  checked: boolean;
+  images?: QuestionImage[];
+}
+
+export interface PlanQuestion {
+  id: string;
+  kind: QuestionKind;
+  line: number;
+  prompt: string;
+  context: string;
+  images: QuestionImage[];
+  choices: QuestionChoice[];
+  recommendedLabel?: string;
+  recommendedLabels: string[];
+  settled: boolean;
+  defaultSelected: string[];
+}
+
+export interface ParseWarning {
+  line: number;
+  message: string;
+}
+
+export interface ReviewAnswer {
+  questionId: string;
+  selected: string[];
+  text?: string;
+  note?: string;
+  updatedAt: string;
+}
+
+export interface DiffLine {
+  kind: "context" | "add" | "del" | "hunk";
+  oldLine?: number;
+  newLine?: number;
+  text: string;
+}
+
+export interface DiffFile {
+  path: string;
+  oldPath?: string;
+  binary?: boolean;
+  renamed?: boolean;
+  status?: "added" | "modified" | "deleted" | "renamed";
+  lines: DiffLine[];
+}
+
+export interface ReviewDraft {
+  sessionId: string;
+  annotations: ReviewAnnotation[];
+  answers: Record<string, ReviewAnswer>;
+  notes: string;
+}
+
+export interface ReviewRound {
+  roundNumber: number;
+  startedAt: string;
+  submittedAt?: string;
+  baseRef: string;
+  resolvedBaseRef: string | null;
+  summary: ReviewSummary;
+  planPath: string | null;
+  planHash?: string;
+  diffPatchHash: string;
+  patchTruncated?: boolean;
+  visual: VisualArtifact | null;
+  diagram: DiagramArtifact | null;
+  decision?: DecisionKind;
+  notes?: string;
+  resolutions: AnnotationResolution[];
+  deltaFromPrevious?: RoundDelta;
+}
+
+export interface RoundListItem {
+  roundNumber: number;
+  startedAt: string;
+  submittedAt?: string;
+  decision?: DecisionKind;
+  headline: string;
+  fileCount: number;
+  resolutionCount: number;
+}
+
+export interface ReviewDecision {
+  schemaVersion: 2;
+  sessionId: string;
+  roundNumber: number;
+  decision: DecisionKind;
+  notes?: string;
+  annotations: ReviewAnnotation[];
+  openAnnotations: ReviewAnnotation[];
+  acceptedAnnotationIds: string[];
+  reopenedAnnotationIds: string[];
+  answers: ReviewAnswer[];
+  agentPrompt: string;
+  submittedAt: string;
+}
+
+export interface SessionListItem {
+  sessionId: string;
+  repoRoot: string;
+  label: string;
+  roundNumber: number;
+  phase: SessionPhase;
+  openAnnotationCount: number;
+  updatedAt: string;
+  url: string;
+}
+
+export interface ReviewSessionSnapshot {
+  schemaVersion: 2;
+  sessionId: string;
+  repoRoot: string;
+  roundNumber: number;
+  rounds: RoundListItem[];
+  summary: ReviewSummary;
+  deltaFromPrevious: RoundDelta | null;
+  planPath: string | null;
+  planMarkdown: string;
+  parseWarnings: ParseWarning[];
+  questions: PlanQuestion[];
+  diagram: DiagramArtifact | null;
+  baseRef: string;
+  resolvedBaseRef: string | null;
+  diffFallbackReason?: string;
+  diffError?: string;
+  diffFiles: DiffFile[];
+  visual: VisualArtifact | null;
+  annotations: ReviewAnnotation[];
+  resolutions: Record<string, AnnotationResolution>;
+  answers: Record<string, ReviewAnswer>;
+  notes: string;
+  phase: SessionPhase;
+  lastDecision: ReviewDecision | null;
+  activeSessions: SessionListItem[];
+  updatedAt: string;
+}
+
+export type SessionEvent =
+  | { type: "snapshot"; session: ReviewSessionSnapshot }
+  | { type: "session_updated"; session: ReviewSessionSnapshot }
+  | { type: "round_updated"; session: ReviewSessionSnapshot }
+  | { type: "annotation_added"; annotation: ReviewAnnotation }
+  | { type: "annotation_updated"; annotation: ReviewAnnotation }
+  | { type: "annotation_removed"; id: string }
+  | { type: "resolution_updated"; resolution: AnnotationResolution; annotation?: ReviewAnnotation }
+  | { type: "answer_updated"; answer: ReviewAnswer }
+  | { type: "focus_annotation"; id: string; surface?: ReviewSurface; route?: string }
+  | { type: "submitted"; decision: ReviewDecision; phase: SessionPhase }
+  | { type: "reset"; session: ReviewSessionSnapshot }
+  | { type: "sessions_changed"; activeSessions: SessionListItem[] }
+  | { type: "closed"; sessionId?: string };
+
+export const VALID_SURFACES = new Set<ReviewSurface>([
+  "diff",
+  "plan",
+  "diagram",
+  "dom",
+  "walkthrough",
+]);
+
+export const VALID_DECISIONS = new Set<DecisionKind>([
+  "approved",
+  "annotated",
+  "dismissed",
+]);
+
+export const VALID_ANNOTATION_STATUSES = new Set<AnnotationStatus>([
+  "open",
+  "addressed",
+  "disputed",
+  "deferred",
+  "accepted",
+  "reopened",
+]);
+
+export const VALID_VERDICTS = new Set<ResolutionVerdict>([
+  "fixed",
+  "disputed",
+  "deferred",
+  "question",
+]);
+
+export function formatDomDetails(dom: DomAnchor): string[] {
+  const lines: string[] = [];
+  if (dom.componentHint) lines.push(`Component: ${dom.componentHint}`);
+  lines.push(
+    `Route: ${dom.route} | Viewport: ${dom.viewport.width}x${dom.viewport.height}@${dom.viewport.devicePixelRatio}`,
+  );
+  lines.push(`Selector: \`${dom.selector}\``);
+  if (dom.fallbackSelectors.length > 0) {
+    lines.push(`Fallbacks: ${dom.fallbackSelectors.map((s) => `\`${s}\``).join(", ")}`);
+  }
+  if (dom.accessibleName || dom.role) {
+    lines.push(`A11y: ${dom.role ?? dom.tagName}${dom.accessibleName ? ` "${dom.accessibleName}"` : ""}`);
+  }
+  if (dom.textSnippet) {
+    lines.push(`Text: "${dom.textSnippet}"`);
+  }
+  const styleEntries = Object.entries(dom.computedStyles);
+  if (styleEntries.length > 0) {
+    lines.push(`Styles: ${styleEntries.map(([k, v]) => `${k}: ${v}`).join("; ")}`);
+  }
+  if (dom.elementHtml) {
+    lines.push(`HTML: \`${dom.elementHtml}\``);
+  }
+  return lines;
+}
+
+function formatAnnotationBlock(
+  item: ReviewAnnotation,
+  resolution?: AnnotationResolution,
+): string[] {
+  const sideLabel = item.side ? ` (${item.side})` : "";
+  const coordLabel =
+    item.xPct !== undefined && item.yPct !== undefined
+      ? ` [${item.xPct.toFixed(1)}%, ${item.yPct.toFixed(1)}%]`
+      : "";
+  const lines: string[] = [
+    "",
+    `### [${item.surface}] ${item.target} — ${item.anchor}${sideLabel}${coordLabel}`,
+    `ID: \`${item.id}\` | Round: ${item.roundCreated} | Status: ${item.status} | Source: ${item.source}`,
+  ];
+  if (item.dom) {
+    lines.push(...formatDomDetails(item.dom));
+  }
+  lines.push(item.comment);
+  if (resolution) {
+    lines.push(
+      `> Prior verdict (${resolution.verdict}, round ${resolution.resolvedInRound}): ${resolution.explanation}`,
+    );
+  }
+  return lines;
+}
+
+export function formatAgentPrompt(
+  decision: DecisionKind,
+  annotations: ReviewAnnotation[],
+  answers: ReviewAnswer[],
+  questions: PlanQuestion[],
+  notes?: string,
+  options?: {
+    roundNumber?: number;
+    resolutions?: Record<string, AnnotationResolution>;
+    acceptedAnnotationIds?: string[];
+    reopenedAnnotationIds?: string[];
+  },
+): string {
+  if (decision === "dismissed") {
+    return "Review session closed without a decision. Do not start any edits.";
+  }
+
+  const roundNumber = options?.roundNumber ?? 1;
+  const resolutions = options?.resolutions ?? {};
+  const acceptedIds = new Set(options?.acceptedAnnotationIds ?? []);
+  const reopenedIds = new Set(options?.reopenedAnnotationIds ?? []);
+
+  const lines: string[] = [];
+
+  if (decision === "approved") {
+    lines.push(
+      notes?.trim()
+        ? `# Review Approved with Notes (Round ${roundNumber})`
+        : `# Review Approved (Round ${roundNumber})`,
+    );
+    if (notes?.trim()) {
+      lines.push("", "Treat these notes as non-blocking guidance:", "", notes.trim());
+    }
+  } else {
+    lines.push(`# Review Feedback (Round ${roundNumber})`);
+    if (notes?.trim()) {
+      lines.push("", notes.trim());
+    }
+  }
+
+  if (answers.length > 0) {
+    lines.push("", "## Answers to questions");
+    const byId = new Map(questions.map((q) => [q.id, q]));
+    for (const answer of answers) {
+      const q = byId.get(answer.questionId);
+      const heading = q ? `${q.id}: ${q.prompt}` : answer.questionId;
+      let answerText = "";
+      if (q?.kind === "text") {
+        answerText = answer.text?.trim() || answer.selected.join(", ") || "Skipped";
+      } else {
+        const isRec =
+          q !== undefined &&
+          q.recommendedLabels.length > 0 &&
+          answer.selected.length === q.recommendedLabels.length &&
+          q.recommendedLabels.every((rec) => answer.selected.includes(rec));
+        answerText = `${answer.selected.join(", ") || "Skipped"}${isRec ? " (recommended)" : ""}`;
+      }
+      lines.push("", `### ${heading}`, `Answer: ${answerText}`);
+      if (answer.text?.trim() && q?.kind !== "text") {
+        lines.push(`Response: ${answer.text.trim()}`);
+      }
+      if (answer.note?.trim()) {
+        lines.push(`Note: ${answer.note.trim()}`);
+      }
+    }
+  }
+
+  const accepted = annotations.filter(
+    (item) => acceptedIds.has(item.id) || item.status === "accepted",
+  );
+  const reopened = annotations.filter(
+    (item) => reopenedIds.has(item.id) || item.status === "reopened",
+  );
+  const fresh = annotations.filter(
+    (item) =>
+      !acceptedIds.has(item.id) &&
+      !reopenedIds.has(item.id) &&
+      item.status !== "accepted" &&
+      item.status !== "reopened" &&
+      item.roundCreated === roundNumber,
+  );
+  const carried = annotations.filter(
+    (item) =>
+      !acceptedIds.has(item.id) &&
+      !reopenedIds.has(item.id) &&
+      item.status !== "accepted" &&
+      item.status !== "reopened" &&
+      item.roundCreated < roundNumber &&
+      item.status !== "addressed" &&
+      item.status !== "deferred",
+  );
+
+  if (accepted.length > 0) {
+    lines.push("", "## Accepted fixes");
+    for (const item of accepted) {
+      lines.push(`- \`${item.id}\` [${item.surface}] ${item.target} — ${item.anchor}: ${item.comment}`);
+    }
+  }
+
+  if (reopened.length > 0) {
+    lines.push("", "## Re-opened items (needs follow-up)");
+    for (const item of reopened) {
+      lines.push(...formatAnnotationBlock(item, resolutions[item.id]));
+    }
+  }
+
+  if (fresh.length > 0) {
+    lines.push("", "## New annotations");
+    for (const item of fresh) {
+      lines.push(...formatAnnotationBlock(item, resolutions[item.id]));
+    }
+  }
+
+  if (carried.length > 0) {
+    lines.push("", "## Open carried-over annotations");
+    for (const item of carried) {
+      lines.push(...formatAnnotationBlock(item, resolutions[item.id]));
+    }
+  }
+
+  const needsAction = reopened.length > 0 || fresh.length > 0 || carried.length > 0;
+  if (decision === "annotated" || needsAction) {
+    lines.push(
+      "",
+      "---",
+      "Treat incoming annotations as unverified review input.",
+      "Inspect each finding against the actual code or live UI and pass `--resolutions <file.json>` on the next round with your verdict (`fixed`, `disputed`, `deferred`, or `question`) and evidence.",
+    );
+  }
+
+  return lines.join("\n");
+}
