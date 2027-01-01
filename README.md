@@ -78,7 +78,9 @@ node baton.ts \
 ### Managing sessions
 
 ```bash
-node baton.ts --list                    # list active sessions on the daemon
+node baton.ts --list                    # list active sessions on the daemon (--json supported)
+node baton.ts --status --session <id>   # print phase, round, and last decision (--json supported)
+node baton.ts --export md --session <id>   # export standalone report (md or json)
 node baton.ts --close --session <id>    # close a single session
 node baton.ts --close                   # stop the persistent daemon
 node baton.ts --close-all               # stop the daemon and close all sessions
@@ -88,24 +90,33 @@ node baton.ts --close-all               # stop the daemon and close all sessions
 
 | Flag | Description |
 | --- | --- |
-| `--plan <path>` | Markdown plan with `:::question`, `:::question-multi`, or `:::question-text` blocks |
-| `--summary <path>` | Walkthrough summary (`.json` or `.md`); auto-derived from git diff when omitted |
-| `--resolutions <path>` | Agent verdicts JSON for previous-round annotations |
-| `--base <ref>` | Git base ref to diff against (auto-detected if omitted) |
-| `--before <path>` / `--after <path>` | Before/after screenshot or SVG assets for the comparison slider |
-| `--url <url>` | Local app URL (`http://localhost:PORT/`) to proxy for live DOM annotation |
+| `--plan <path>` | Optional Markdown plan with `:::question`, `:::question-multi`, or `:::question-text` blocks |
+| `--summary <path\|->` | Optional walkthrough summary (`.json`, `.md`, or `-` for stdin); auto-derived from git diff when omitted |
+| `--resolutions <path\|->` | Optional agent verdicts JSON (or `-` for stdin) for previous-round annotations |
+| `--base <ref>` | Git base ref to compare against (auto-detected if omitted) |
+| `--before <path>` / `--after <path>` | Before/after screenshot or SVG asset paths for the comparison slider |
+| `--url <url>` | Running local app URL (`http://localhost:PORT/`) to proxy for live DOM annotation |
 | `--live-mode <mode>` | Live view mode: `iframe`, `tab`, or `snippet` (default: `iframe`) |
-| `--insecure-localhost` | Allow self-signed HTTPS loopback dev servers in the proxy |
+| `--insecure-localhost` | Allow self-signed HTTPS loopback dev server in the proxy |
+| `--ca-cert <path>` | Custom CA certificate PEM path for the HTTPS loopback proxy |
+| `--proxy-port <n>` | Pin the live-app proxy to a fixed local port (useful for SSH port forwarding) |
 | `--session <id>` | Explicit session ID (defaults to `<repo>-<hash>`) |
 | `--port <n>` | Server port (default: `4310`) |
-| `--data-dir <path>` | Override state directory (default: `~/.local/state/baton`) |
+| `--data-dir <path>` | Override storage directory (default: `~/.local/state/baton`) |
 | `--idle-minutes <n>` | Optional idle timeout to auto-close inactive sessions |
-| `--new-round` / `--reset` | Advance to the next round, or clear draft state and round history |
-| `--json` | Emit `ReviewDecision` v2 JSON on `stdout` |
-| `--open` | Open the session URL in your default browser (`--no-open` is accepted as a no-op) |
-| `--list` / `--close` / `--close-all` | Inspect or stop sessions and the daemon |
+| `--new-round` / `--reset` | Force advancing to the next review round, or clear draft annotations, answers, and round history |
+| `--no-wait` | Start/update session and exit immediately with the URL (or summary JSON with `--json`) |
+| `--wait-timeout <sec>` | Fail with exit `3` if no decision arrives within `N` seconds |
+| `--status` | Print current phase, round, and last decision for the session |
+| `--export <md\|json>` | Export a standalone review report (`md` or `json`) for the session |
+| `--json` | Print `ReviewDecision` v2 JSON on `stdout` (also outputs JSON for `--list`, `--status`, and `--no-wait`) |
+| `--open` / `--no-open` | Open the session URL in your browser (`--no-open` is kept as a no-op for compatibility) |
+| `--list` / `--close` / `--close-all` | List active sessions, stop the daemon (or close only `--session <id>`), or stop the daemon and all sessions |
+| `--help`, `-h` | Show CLI help text |
 
-**Exit codes:** `0` approved · `1` annotated or dismissed · `2` startup/usage failure.
+> **Stdin note:** Only one of `--summary` or `--resolutions` may use `-` in a single invocation.
+
+**Exit codes:** `0` approved (or `--no-wait` / `--status` / `--export` succeeded) · `1` annotated or dismissed · `2` startup/usage failure · `3` wait timeout (`--wait-timeout` expired). *(A blocking wait interrupted by a connection error exits `130`.)*
 
 ## Agent skill
 
@@ -113,17 +124,17 @@ Drop [baton-skill/SKILL.md](baton-skill/SKILL.md) into your agent's skills direc
 
 ## Editor & ADE integration
 
-baton stays strictly loopback-only and stores its owner-only (`0600`) runtime discovery file at `${BATON_DATA_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/baton}/runtime.json`.
+baton stays strictly loopback-only and stores its owner-only (`0600`) runtime discovery file at `${BATON_DATA_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/baton}/runtime.json` (or `runtime-<port>.json` when running on a non-default port).
 
-- Send `X-Baton-Token: <token>` on mutating requests (`POST`, `PATCH`, `DELETE`) and `GET /api/sessions/:id/wait`.
+- Send `X-Baton-Token: <token>` (or `?token=<token>`) on mutating requests (`POST`, `PATCH`, `DELETE`) and `GET /api/sessions/:id/wait`. Set `BATON_REQUIRE_READ_TOKEN=1` on shared hosts to also require the token on read and SSE endpoints.
 - `GET /api/health` confirms a running daemon (`app: "baton"`) without exposing the token.
 - See [docs/editor-adapter-protocol.md](docs/editor-adapter-protocol.md) for the full REST + SSE contract, and run `node ide-adapter-example.ts` to test live two-way gutter comments.
 
 ## Security & persistence
 
-- **Hardened localhost:** loopback binding, `Origin` validation, ephemeral `X-Baton-Token` auth, and `sessionId` traversal protection.
+- **Hardened localhost:** loopback binding, `Host` and `Origin` validation, ephemeral `X-Baton-Token` auth, and `sessionId` traversal protection.
 - **Safe HTML capture:** element snapshots redact sensitive HTML and strip scripts and inline handlers before storage.
-- **Atomic writes:** session metadata, round deltas, and content-hashed visual assets are persisted atomically under `~/.local/state/baton` (override with `BATON_DATA_DIR`).
+- **Atomic writes:** session metadata, round deltas, and content-hashed visual assets are persisted atomically under `~/.local/state/baton` (override with `BATON_DATA_DIR`, falling back to `$XDG_STATE_HOME/baton`).
 
 ## Project layout
 
@@ -138,6 +149,9 @@ baton stays strictly loopback-only and stores its owner-only (`0600`) runtime di
 | `src/proxy.ts` | Loopback-only reverse proxy with WebSocket upgrade piping and HTML inspector injection |
 | `src/server.ts` | Multi-session HTTP + SSE server (`/api/sessions/:id/*` + legacy aliases) |
 | `src/baton.ts` | CLI launcher (`node:util` `parseArgs`, daemon reuse, stderr URL, stdout JSON/prompt) |
+| `baton.ts` / `server.ts` | Root compatibility wrappers re-exporting `src/baton.ts` and `src/server.ts` |
+| `ide-adapter-example.ts` | Sample two-way IDE/ADE gutter adapter using REST + SSE |
+| `baton-skill/` | Agent skill definition (`SKILL.md`) for `/baton` multi-round workflows |
 | `public/` | Modular zero-build browser UI (`app.js`, `markdown.js`, `renderers/*.js`, `inspector.js`) |
 | `assets/` | Brand mark (`icon.svg`, `icon.png`) and README/GitHub social banner (`social-preview.svg`, `social-preview.png`) |
 | `examples/` | Sample card SVGs, Markdown plan, walkthrough summary, and round-2 verdicts |
