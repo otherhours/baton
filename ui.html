@@ -555,11 +555,13 @@
     <div class="brand">
       <span>Hybrid Review Gate</span>
       <span class="pill"><span id="sse-dot" class="dot"></span><span id="sse-label">Connecting</span></span>
+      <span class="pill" id="phase-pill">Reviewing</span>
       <span class="pill" id="stats-pill">0 annotations · 0 answers</span>
     </div>
     <div class="header-actions">
       <button type="button" id="toggle-output">View Agent Output</button>
       <button type="button" id="reset-btn">Reset Draft</button>
+      <button type="button" id="close-server-btn">Close Server</button>
     </div>
   </header>
 
@@ -825,8 +827,21 @@
         notesEl.value = state.notes;
       }
 
+      const phasePill = document.getElementById("phase-pill");
+      const phaseLabels = {
+        reviewing: "Waiting for review",
+        working: "Agent applying feedback…",
+        approved: "Approved · Server live",
+        dismissed: "Dismissed · Server live",
+      };
+      if (phasePill) {
+        phasePill.textContent = phaseLabels[state.phase] || "Reviewing";
+      }
+
       const bannerEl = document.getElementById("decision-banner");
-      if (state.lastDecision) {
+      if (state.phase === "working") {
+        bannerEl.innerHTML = `<div class="decision-banner annotated">Feedback sent — keeping this tab open while the agent applies edits.</div>`;
+      } else if (state.lastDecision) {
         const d = state.lastDecision;
         bannerEl.innerHTML = `<div class="decision-banner ${esc(d.decision)}">Last decision: ${esc(d.decision)} (${esc(new Date(d.submittedAt).toLocaleTimeString())})</div>`;
       } else {
@@ -1089,6 +1104,11 @@
         document.getElementById("summary-notes").value = "";
         return;
       }
+
+      if (event.target.id === "close-server-btn") {
+        await api("/api/shutdown", { method: "POST" });
+        return;
+      }
     });
 
     document.addEventListener("input", (event) => {
@@ -1145,8 +1165,14 @@
 
       es.onmessage = (msg) => {
         const evt = JSON.parse(msg.data);
-        if (evt.type === "snapshot" || evt.type === "reset") {
+        if (evt.type === "snapshot" || evt.type === "reset" || evt.type === "session_updated") {
           state = evt.session;
+          if (evt.type === "session_updated") {
+            const notesEl = document.getElementById("summary-notes");
+            if (notesEl && !state.notes) notesEl.value = "";
+            showOutput = false;
+            activeComposer = null;
+          }
           if (!didAutoSelectTab) {
             didAutoSelectTab = true;
             if (state.visual) setActiveTab("visual");
@@ -1166,7 +1192,14 @@
           renderTray();
         } else if (evt.type === "submitted") {
           state.lastDecision = evt.decision;
+          state.phase = evt.phase ?? state.phase;
           renderTray();
+        } else if (evt.type === "closed") {
+          dot.className = "dot off";
+          label.textContent = "Server closed";
+          const phasePill = document.getElementById("phase-pill");
+          if (phasePill) phasePill.textContent = "Closed";
+          es.close();
         }
       };
     }

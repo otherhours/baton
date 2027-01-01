@@ -14,7 +14,7 @@ Trigger this skill whenever the user includes `/diffy` anywhere in their request
    - **Multi-file or ambiguous change:** write a short plan (with `:::question` blocks for real tradeoffs), launch `diffy --plan <file>` to get approval first, then edit and launch `diffy` again for the final diff/visual review.
    - **Doc or diagram only:** pass `--plan <file>` and review directly without touching code.
 
-2. **Launch the one-shot review gate:**
+2. **Launch the persistent review gate:**
 
 ```bash
 node diffy.ts \
@@ -26,10 +26,11 @@ node diffy.ts \
   [--url http://localhost:3000]
 ```
 
+- `diffy.ts` reuses a single persistent local server on **`http://localhost:4310`** (falling back to a free port only if another app holds `4310`), so every review round refreshes the same browser tab live over SSE instead of spawning a new port.
 - `diffy.ts` prints the live URL to **stderr** and does **not** open the browser automatically (pass `--open` only if the user explicitly asks for it).
 - Omit `--base` unless comparing against a specific ref; `diffy` auto-detects the default branch (`main`, `master`, `origin/HEAD`, or `HEAD`) and falls back to `HEAD~1` when the working tree has no changes against it.
-- Give the user the URL right away when launching the session, and remind them of it again at the end when your turn or work finishes (noting whether the session is still waiting or already closed).
-- Wait for the process to exit. It emits one `ReviewDecision` JSON object on **stdout**.
+- Give the user the URL right away when launching the session, and remind them of it again at the end when your turn or work finishes (noting whether it is waiting for review, applying feedback, or ready to close via **Close Server** / `node diffy.ts --close`).
+- Wait for the process to exit. It emits one `ReviewDecision` JSON object on **stdout** while leaving the server running.
 - While the session is open, an IDE/ADE native diff adapter can push gutter comments into the same live session via `POST <url>/api/annotations` with `{ "surface": "diff", "target": "...", "anchor": "line N", "side": "new", "comment": "...", "source": "ide-adapter" }`.
 
 3. **Handle the `ReviewDecision`:**

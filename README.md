@@ -4,7 +4,7 @@ Hybrid ADE/IDE + in-browser review loop for coding agents. Keeps code diffs insi
 
 Zero external dependencies — runs directly on Node 24's built-in TypeScript support.
 
-## Quick start: one-shot `/diffy` gate
+## Quick start: persistent `/diffy` gate
 
 ```bash
 node diffy.ts \
@@ -14,9 +14,11 @@ node diffy.ts \
   --plan examples/plan-bulk-actions.md
 ```
 
-- Picks a free localhost port and prints the session URL to `stderr` at startup and again on exit.
+- Reuses a single persistent local server on **`http://localhost:4310`** (pass `--port <n>` to override; falls back to a free port only if `4310` is occupied by another app).
+- Updates the open browser tab live over SSE whenever `diffy.ts` runs again, instead of killing the tab or spinning up a new port each round.
 - Does not open the browser automatically (pass `--open` to opt in; `--no-open` is still accepted as a no-op).
-- Waits for **Approve**, **Send Feedback**, or **Dismiss**, emits `ReviewDecision` JSON on `stdout` (or Markdown prompt without `--json`), and exits `0` (`approved`), `1` (`annotated` / `dismissed`), or `2` (startup failure).
+- Waits on `GET /api/wait` for **Approve**, **Send Feedback**, or **Dismiss**, emits `ReviewDecision` JSON on `stdout` (or Markdown prompt without `--json`), and exits `0` (`approved`), `1` (`annotated` / `dismissed`), or `2` (startup failure) while keeping the server alive.
+- Stop the persistent server anytime with the **Close Server** button in the UI or `node diffy.ts --close` (and pass `--reset` to clear the previous draft on launch).
 
 ## Persistent demo server mode
 
@@ -43,11 +45,15 @@ node ide-adapter-example.ts
 
 ## HTTP API
 
-- `GET /api/session` — full snapshot (plan, questions, git diff, visual artifact, draft annotations, answers)
+- `GET /api/health` — confirms a running `diffy` instance (`app: "diffy"`, port, phase)
+- `GET /api/session` — full snapshot (plan, questions, git diff, visual artifact, draft annotations, answers, phase)
+- `POST /api/session` — update the live session context (repo, plan, base ref, visuals, session id) and broadcast `session_updated`
+- `GET /api/wait` — long-poll until the next `ReviewDecision` without closing the server
 - `GET /api/events` — Server-Sent Events stream for live sync across surfaces
-- `GET /api/asset?kind=before|after` — serves only the configured before/after visual assets
+- `GET /api/asset?kind=before|after&v=<n>` — serves the configured before/after visual assets with cache busting
 - `POST /api/annotations` — add an annotation from `diff`, `plan`, `diagram`, or `dom`
 - `DELETE /api/annotations/:id` — remove an annotation
 - `POST /api/answers` — save a `:::question` selection and optional note
 - `POST /api/submit` — finalize with `approved`, `annotated`, or `dismissed` and emit `agentPrompt`
 - `POST /api/reset` — clear the current draft
+- `POST /api/shutdown` — stop the persistent server cleanly

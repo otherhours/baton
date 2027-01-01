@@ -17,6 +17,7 @@ import {
   type ReviewSessionSnapshot,
   type ReviewSurface,
   type SessionEvent,
+  type SessionPhase,
   type VisualArtifact,
 } from "./protocol.ts";
 
@@ -97,15 +98,18 @@ export async function startReviewServer(
   options: ServerOptions = {},
 ): Promise<RunningReviewServer> {
   const requestedPort = options.port ?? 4310;
-  const repoRoot = resolve(options.repoRoot ?? defaultRepoRoot);
-  const planPath = options.planPath ?? "examples/plan-bulk-actions.md";
-  const explicitBaseRef = options.baseRef?.trim() || undefined;
-  const requestedBaseRef = explicitBaseRef ?? "auto";
-  const sessionId = options.sessionId ?? "demo-session";
-  const beforeFile = options.beforePath ? resolve(repoRoot, options.beforePath) : undefined;
-  const afterFile = options.afterPath ? resolve(repoRoot, options.afterPath) : undefined;
-  const appUrl = isSafeHttpUrl(options.appUrl) ? options.appUrl : undefined;
-  const draftFile = join(defaultDraftsDir, `${sessionId}.json`);
+  let repoRoot = resolve(options.repoRoot ?? defaultRepoRoot);
+  let planPath = options.planPath ?? "examples/plan-bulk-actions.md";
+  let explicitBaseRef = options.baseRef?.trim() || undefined;
+  let requestedBaseRef = explicitBaseRef ?? "auto";
+  let sessionId = options.sessionId ?? "demo-session";
+  let beforePathOpt = options.beforePath;
+  let afterPathOpt = options.afterPath;
+  let beforeFile = beforePathOpt ? resolve(repoRoot, beforePathOpt) : undefined;
+  let afterFile = afterPathOpt ? resolve(repoRoot, afterPathOpt) : undefined;
+  let appUrl = isSafeHttpUrl(options.appUrl) ? options.appUrl : undefined;
+  let draftFile = join(defaultDraftsDir, `${sessionId}.json`);
+  let assetVersion = 1;
 
   interface GitResult {
     ok: boolean;
@@ -305,9 +309,9 @@ export async function startReviewServer(
   function buildVisual(): VisualArtifact | null {
     if (!beforeFile && !afterFile && !appUrl) return null;
     return {
-      label: options.afterPath ?? options.beforePath ?? appUrl ?? "visual",
-      beforeUrl: beforeFile ? "/api/asset?kind=before" : undefined,
-      afterUrl: afterFile ? "/api/asset?kind=after" : undefined,
+      label: afterPathOpt ?? beforePathOpt ?? appUrl ?? "visual",
+      beforeUrl: beforeFile ? `/api/asset?kind=before&v=${assetVersion}` : undefined,
+      afterUrl: afterFile ? `/api/asset?kind=after&v=${assetVersion}` : undefined,
       appUrl,
     };
   }
@@ -333,7 +337,9 @@ export async function startReviewServer(
 
   let draft = loadDraft();
   let lastDecision: ReviewDecision | null = null;
+  let phase: SessionPhase = "reviewing";
   const sseClients = new Set<ServerResponse>();
+  const waiters = new Set<(decision: ReviewDecision) => void>();
   let resolveDecision: ((decision: ReviewDecision) => void) | null = null;
   const decisionPromise = new Promise<ReviewDecision>((resolvePromise) => {
     resolveDecision = resolvePromise;
@@ -357,8 +363,32 @@ export async function startReviewServer(
       annotations: draft.annotations,
       answers: draft.answers,
       notes: draft.notes,
+      phase,
       lastDecision,
     };
+  }
+
+  function nextPhaseFor(decision: ReviewDecision): SessionPhase {
+    if (decision.decision === "dismissed") return "dismissed";
+    if (decision.decision === "annotated" || decision.annotations.length > 0) {
+      return "working";
+    }
+    return "approved";
+  }
+
+  function closeServerSoon(): void {
+    broadcast({ type: "closed" });
+    setImmediate(() => {
+      for (const client of sseClients) {
+        client.end();
+      }
+      sseClients.clear();
+      server.close(() => {
+        if (!options.once) {
+          process.exit(0);
+        }
+      });
+    });
   }
 
   function broadcast(event: SessionEvent): void {
@@ -398,8 +428,106 @@ export async function startReviewServer(
         return;
       }
 
+      if (method === "GET" && url.pathname === "/api/health") {
+        sendJson(res, 200, {
+          ok: true,
+          app: "diffy",
+          port: activePort,
+          sessionId,
+          phase,
+        });
+        return;
+      }
+
       if (method === "GET" && url.pathname === "/api/session") {
         sendJson(res, 200, buildSnapshot());
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/api/session") {
+        const body = await readJsonBody<{
+          repoRoot?: string;
+          planPath?: string;
+          baseRef?: string | null;
+          beforePath?: string | null;
+          afterPath?: string | null;
+          appUrl?: string | null;
+          sessionId?: string;
+          clearDraft?: boolean;
+        }>(req);
+
+        const nextSessionId = body.sessionId?.trim() || sessionId;
+        const sessionChanged = nextSessionId !== sessionId;
+        const startingNewRound = sessionChanged || phase !== "reviewing" || Boolean(body.clearDraft);
+
+        if (body.repoRoot?.trim()) {
+          repoRoot = resolve(body.repoRoot.trim());
+        }
+        if (body.planPath?.trim()) {
+          planPath = body.planPath.trim();
+        }
+        if (body.baseRef !== undefined) {
+          explicitBaseRef = body.baseRef?.trim() || undefined;
+          requestedBaseRef = explicitBaseRef ?? "auto";
+        }
+        if (body.beforePath !== undefined) {
+          beforePathOpt = body.beforePath?.trim() || undefined;
+          beforeFile = beforePathOpt ? resolve(repoRoot, beforePathOpt) : undefined;
+        }
+        if (body.afterPath !== undefined) {
+          afterPathOpt = body.afterPath?.trim() || undefined;
+          afterFile = afterPathOpt ? resolve(repoRoot, afterPathOpt) : undefined;
+        }
+        if (body.appUrl !== undefined) {
+          appUrl = isSafeHttpUrl(body.appUrl ?? undefined) ? body.appUrl ?? undefined : undefined;
+        }
+
+        if (sessionChanged) {
+          sessionId = nextSessionId;
+          draftFile = join(defaultDraftsDir, `${sessionId}.json`);
+          draft = body.clearDraft
+            ? { sessionId, annotations: [], answers: {}, notes: "" }
+            : loadDraft();
+          lastDecision = null;
+        } else if (startingNewRound) {
+          draft = {
+            sessionId,
+            annotations: [],
+            answers: body.clearDraft ? {} : draft.answers,
+            notes: "",
+          };
+          saveDraft(draft);
+        }
+
+        assetVersion += 1;
+        phase = "reviewing";
+        const session = buildSnapshot();
+        broadcast({ type: "session_updated", session });
+        sendJson(res, 200, session);
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/wait") {
+        let settled = false;
+        const finish = (decision: ReviewDecision) => {
+          if (settled) return;
+          settled = true;
+          waiters.delete(finish);
+          sendJson(res, 200, decision);
+        };
+        waiters.add(finish);
+        res.on("close", () => {
+          if (!settled && !res.writableEnded) {
+            settled = true;
+            waiters.delete(finish);
+          }
+        });
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/api/shutdown") {
+        sendJson(res, 200, { ok: true, closing: true });
+        closeServerSoon();
         return;
       }
 
@@ -541,7 +669,8 @@ export async function startReviewServer(
         };
 
         lastDecision = decision;
-        broadcast({ type: "submitted", decision });
+        phase = nextPhaseFor(decision);
+        broadcast({ type: "submitted", decision, phase });
 
         if (!options.once) {
           console.log("\n=== ReviewDecision Submitted ===");
@@ -549,6 +678,11 @@ export async function startReviewServer(
         }
 
         sendJson(res, 200, decision);
+
+        for (const notify of [...waiters]) {
+          notify(decision);
+        }
+        waiters.clear();
 
         if (resolveDecision) {
           const done = resolveDecision;
@@ -561,6 +695,7 @@ export async function startReviewServer(
       if (method === "POST" && url.pathname === "/api/reset") {
         draft = { sessionId, annotations: [], answers: {}, notes: "" };
         lastDecision = null;
+        phase = "reviewing";
         saveDraft(draft);
         const session = buildSnapshot();
         broadcast({ type: "reset", session });
@@ -614,19 +749,23 @@ function readFlag(name: string): string | undefined {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number.parseInt(readFlag("--port") ?? "4310", 10);
+  const repoRoot = readFlag("--repo");
   const planPath = readFlag("--plan") ?? "examples/plan-bulk-actions.md";
   const baseRef = readFlag("--base");
   const beforePath = readFlag("--before");
   const afterPath = readFlag("--after");
   const appUrl = readFlag("--url");
+  const sessionId = readFlag("--session") ?? "diffy-session";
 
   const running = await startReviewServer({
     port,
+    repoRoot,
     planPath,
     baseRef,
     beforePath,
     afterPath,
     appUrl,
+    sessionId,
     once: false,
   });
 
