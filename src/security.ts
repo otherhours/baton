@@ -17,7 +17,7 @@ const SESSION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 export interface RuntimeInfo {
-  app: "diffy";
+  app: "baton";
   pid: number;
   port: number;
   token: string;
@@ -25,11 +25,11 @@ export interface RuntimeInfo {
 }
 
 export function resolveDataDir(): string {
-  const explicit = process.env.DIFFY_DATA_DIR?.trim();
+  const explicit = process.env.BATON_DATA_DIR?.trim();
   if (explicit) return resolve(explicit);
   const xdg = process.env.XDG_STATE_HOME?.trim();
-  if (xdg) return resolve(xdg, "diffy");
-  return resolve(homedir(), ".local", "state", "diffy");
+  if (xdg) return resolve(xdg, "baton");
+  return resolve(homedir(), ".local", "state", "baton");
 }
 
 export function ensurePrivateDir(dirPath: string): void {
@@ -129,7 +129,7 @@ export function timingSafeTokenEqual(expected: string, actual: string): boolean 
 }
 
 export function extractRequestToken(req: IncomingMessage, url: URL): string | undefined {
-  const header = req.headers["x-diffy-token"];
+  const header = req.headers["x-baton-token"];
   if (typeof header === "string" && header.trim()) return header.trim();
   const query = url.searchParams.get("token");
   if (query && query.trim()) return query.trim();
@@ -159,7 +159,7 @@ export function readRuntimeFile(dataDir: string, port?: number): RuntimeInfo | n
     if (!existsSync(path)) continue;
     try {
       const parsed = JSON.parse(readFileSync(path, "utf8")) as RuntimeInfo;
-      if (parsed && parsed.app === "diffy" && typeof parsed.token === "string" && typeof parsed.port === "number") {
+      if (parsed && parsed.app === "baton" && typeof parsed.token === "string" && typeof parsed.port === "number") {
         if (port === undefined || parsed.port === port) return parsed;
       }
     } catch {

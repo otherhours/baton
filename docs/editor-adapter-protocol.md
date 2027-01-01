@@ -1,14 +1,14 @@
 # Editor / ADE Adapter Protocol (v2)
 
-This contract connects a native editor diff view (VS Code `CommentController`, Zed, or T3 Code) to a running `diffy` daemon so gutter comments, agent verdicts, and human acceptance stay synchronized in real time.
+This contract connects a native editor diff view (VS Code `CommentController`, Zed, or T3 Code) to a running `baton` daemon so gutter comments, agent verdicts, and human acceptance stay synchronized in real time.
 
 ## 1. Discovery & Authentication
 
 Read the owner-only (`0600`) runtime state file:
 
-- Path: `${DIFFY_DATA_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/diffy}/runtime.json`
-- Shape: `{ "app": "diffy", "pid": 12345, "port": 4310, "token": "<base64url>", "startedAt": "..." }`
-- Send `X-Diffy-Token: <token>` on every mutating request (`POST`, `PATCH`, `DELETE`) and on `GET /api/sessions/:id/wait`.
+- Path: `${BATON_DATA_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/baton}/runtime.json`
+- Shape: `{ "app": "baton", "pid": 12345, "port": 4310, "token": "<base64url>", "startedAt": "..." }`
+- Send `X-Baton-Token: <token>` on every mutating request (`POST`, `PATCH`, `DELETE`) and on `GET /api/sessions/:id/wait`.
 - Verify server identity via `GET http://127.0.0.1:<port>/api/health` (never leaks the token).
 
 ## 2. Session-Scoped REST Endpoints

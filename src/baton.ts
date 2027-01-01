@@ -21,10 +21,10 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const serverScript = join(__dirname, "server.ts");
 const DEFAULT_PORT = 4310;
 
-const HELP_TEXT = `diffy — comprehension-first local review cockpit
+const HELP_TEXT = `baton — comprehension-first local review cockpit
 
 Usage:
-  node diffy.ts [options]
+  node baton.ts [options]
 
 Options:
   --plan <path>            Optional Markdown plan with :::question / -multi / -text blocks
@@ -39,7 +39,7 @@ Options:
   --insecure-localhost     Allow self-signed HTTPS loopback dev server in proxy
   --session <id>           Explicit session id (defaults to <repo>-<hash>)
   --port <n>               Server port (default: 4310)
-  --data-dir <path>        Override storage dir (default: ~/.local/state/diffy)
+  --data-dir <path>        Override storage dir (default: ~/.local/state/baton)
   --idle-minutes <n>       Optional idle timeout to auto-close inactive sessions
   --new-round              Force advancing to the next review round
   --reset                  Clear draft annotations, answers, and round history
@@ -69,7 +69,7 @@ function openBrowser(url: string): void {
   child.unref();
 }
 
-async function checkDiffyHealth(port: number): Promise<"diffy" | "busy" | "free"> {
+async function checkBatonHealth(port: number): Promise<"baton" | "busy" | "free"> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 500);
   try {
@@ -78,7 +78,7 @@ async function checkDiffyHealth(port: number): Promise<"diffy" | "busy" | "free"
     });
     if (!res.ok) return "busy";
     const data = (await res.json()) as { app?: string };
-    return data.app === "diffy" ? "diffy" : "busy";
+    return data.app === "baton" ? "baton" : "busy";
   } catch (err) {
     const code =
       err &&
@@ -119,7 +119,7 @@ async function waitForServerReady(
 ): Promise<string | null> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if ((await checkDiffyHealth(port)) === "diffy") {
+    if ((await checkBatonHealth(port)) === "baton") {
       const runtime = readRuntimeFile(dataDir, port);
       if (runtime?.token) return runtime.token;
     }
@@ -162,7 +162,7 @@ export async function runCli(argv: string[]): Promise<number> {
     });
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
-    console.error("Run `node diffy.ts --help` for usage.");
+    console.error("Run `node baton.ts --help` for usage.");
     return 2;
   }
 
@@ -198,9 +198,9 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (v.list) {
-    const state = await checkDiffyHealth(requestedPort);
-    if (state !== "diffy") {
-      console.error(`No diffy server running on port ${requestedPort}`);
+    const state = await checkBatonHealth(requestedPort);
+    if (state !== "baton") {
+      console.error(`No baton server running on port ${requestedPort}`);
       return 0;
     }
     const res = await fetch(`http://127.0.0.1:${requestedPort}/api/sessions`);
@@ -208,7 +208,7 @@ export async function runCli(argv: string[]): Promise<number> {
     if (v.json) {
       process.stdout.write(`${JSON.stringify(data.sessions, null, 2)}\n`);
     } else if (data.sessions.length === 0) {
-      console.log("No active diffy sessions.");
+      console.log("No active baton sessions.");
     } else {
       for (const s of data.sessions) {
         console.log(
@@ -220,9 +220,9 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (v.close || v["close-all"]) {
-    const state = await checkDiffyHealth(requestedPort);
-    if (state !== "diffy") {
-      console.error(`No diffy server running on port ${requestedPort}`);
+    const state = await checkBatonHealth(requestedPort);
+    if (state !== "baton") {
+      console.error(`No baton server running on port ${requestedPort}`);
       return 0;
     }
     const runtime = readRuntimeFile(dataDir, requestedPort);
@@ -230,7 +230,7 @@ export async function runCli(argv: string[]): Promise<number> {
       console.error(`Could not read runtime token from ${dataDir} for port ${requestedPort}.`);
       return 2;
     }
-    const headers = { "x-diffy-token": runtime.token };
+    const headers = { "x-baton-token": runtime.token };
     if (v.close && !v["close-all"] && explicitSessionId) {
       const res = await fetch(
         `http://127.0.0.1:${requestedPort}/api/sessions/${encodeURIComponent(explicitSessionId)}/close`,
@@ -240,7 +240,7 @@ export async function runCli(argv: string[]): Promise<number> {
         console.error(`Failed to close session ${explicitSessionId}: HTTP ${res.status}`);
         return 2;
       }
-      console.error(`diffy session closed: ${explicitSessionId}`);
+      console.error(`baton session closed: ${explicitSessionId}`);
       return 0;
     }
     const res = await fetch(`http://127.0.0.1:${requestedPort}/api/shutdown`, {
@@ -249,10 +249,10 @@ export async function runCli(argv: string[]): Promise<number> {
       signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) {
-      console.error(`Failed to shut down diffy server: HTTP ${res.status}`);
+      console.error(`Failed to shut down baton server: HTTP ${res.status}`);
       return 2;
     }
-    console.error(`diffy server closed: http://localhost:${requestedPort}`);
+    console.error(`baton server closed: http://localhost:${requestedPort}`);
     return 0;
   }
 
@@ -292,16 +292,16 @@ export async function runCli(argv: string[]): Promise<number> {
 
   const sessionId = explicitSessionId ?? defaultSessionIdForRepo(repoRoot);
   let activePort = requestedPort === 0 ? await pickFreePort() : requestedPort;
-  let health = await checkDiffyHealth(activePort);
+  let health = await checkBatonHealth(activePort);
   let reusedExisting = false;
   let token: string | null = null;
 
-  if (health === "diffy") {
+  if (health === "baton") {
     reusedExisting = true;
     token = readRuntimeFile(dataDir, activePort)?.token ?? null;
     if (!token) {
       console.error(
-        `A diffy server is already running on port ${activePort}, but no matching runtime token was found in ${dataDir}. Pass --port <other> or --data-dir <dir>.`,
+        `A baton server is already running on port ${activePort}, but no matching runtime token was found in ${dataDir}. Pass --port <other> or --data-dir <dir>.`,
       );
       return 2;
     }
@@ -313,7 +313,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       const fallbackPort = await pickFreePort();
       console.error(
-        `Default port ${activePort} is busy; starting diffy on http://localhost:${fallbackPort} instead.`,
+        `Default port ${activePort} is busy; starting baton on http://localhost:${fallbackPort} instead.`,
       );
       activePort = fallbackPort;
     }
@@ -335,13 +335,13 @@ export async function runCli(argv: string[]): Promise<number> {
       detached: true,
       stdio: "ignore",
       cwd: __dirname,
-      env: { ...process.env, DIFFY_DATA_DIR: dataDir },
+      env: { ...process.env, BATON_DATA_DIR: dataDir },
     });
     child.unref();
 
     token = await waitForServerReady(activePort, dataDir);
     if (!token) {
-      console.error(`Timed out waiting for diffy server on port ${activePort}`);
+      console.error(`Timed out waiting for baton server on port ${activePort}`);
       return 2;
     }
   }
@@ -351,7 +351,7 @@ export async function runCli(argv: string[]): Promise<number> {
   const displayUrl = `http://localhost:${activePort}/s/${encodeURIComponent(sessionId)}`;
   const headers = {
     "content-type": "application/json",
-    "x-diffy-token": token,
+    "x-baton-token": token,
   };
 
   const updateRes = await fetch(`${sessionApiUrl}/rounds`, {
@@ -375,7 +375,7 @@ export async function runCli(argv: string[]): Promise<number> {
   });
 
   if (!updateRes.ok) {
-    console.error(`Failed to update diffy session: ${await updateRes.text()}`);
+    console.error(`Failed to update baton session: ${await updateRes.text()}`);
     return 2;
   }
 
@@ -385,24 +385,24 @@ export async function runCli(argv: string[]): Promise<number> {
 
   // Status always goes to stderr so stdout stays clean for JSON or prompt parsing.
   console.error(
-    `diffy session ${reusedExisting ? "updated" : "ready"}: ${displayUrl} (round ${snap.roundNumber})`,
+    `baton session ${reusedExisting ? "updated" : "ready"}: ${displayUrl} (round ${snap.roundNumber})`,
   );
   console.error(
-    `diffy diff ready: base=${snap.resolvedBaseRef ?? snap.baseRef} files=${snap.diffFiles.length}`,
+    `baton diff ready: base=${snap.resolvedBaseRef ?? snap.baseRef} files=${snap.diffFiles.length}`,
   );
-  if (snap.diffFallbackReason) console.error(`diffy diff note: ${snap.diffFallbackReason}`);
-  if (snap.diffError) console.error(`diffy diff error: ${snap.diffError}`);
+  if (snap.diffFallbackReason) console.error(`baton diff note: ${snap.diffFallbackReason}`);
+  if (snap.diffError) console.error(`baton diff error: ${snap.diffError}`);
   if (snap.resolutionWarnings?.length) {
-    for (const w of snap.resolutionWarnings) console.error(`diffy resolution note: ${w}`);
+    for (const w of snap.resolutionWarnings) console.error(`baton resolution note: ${w}`);
   }
   if (snap.visual?.proxyUrl) {
-    console.error(`diffy live-app proxy: ${snap.visual.proxyUrl}`);
+    console.error(`baton live-app proxy: ${snap.visual.proxyUrl}`);
   } else if (snap.visual?.proxyError) {
-    console.error(`diffy live-app note: ${snap.visual.proxyError}`);
+    console.error(`baton live-app note: ${snap.visual.proxyError}`);
   }
   if (beforePath || afterPath) {
     console.error(
-      `diffy visual attached: before=${beforePath ?? "none"} after=${afterPath ?? "none"}`,
+      `baton visual attached: before=${beforePath ?? "none"} after=${afterPath ?? "none"}`,
     );
   }
   console.error(
@@ -416,7 +416,7 @@ export async function runCli(argv: string[]): Promise<number> {
   let decision: ReviewDecision;
   try {
     const waitRes = await fetch(`${sessionApiUrl}/wait`, {
-      headers: { "x-diffy-token": token },
+      headers: { "x-baton-token": token },
     });
     if (!waitRes.ok) {
       throw new Error(`HTTP ${waitRes.status}: ${await waitRes.text()}`);
@@ -424,7 +424,7 @@ export async function runCli(argv: string[]): Promise<number> {
     decision = (await waitRes.json()) as ReviewDecision;
   } catch (err) {
     console.error(
-      `diffy wait interrupted: ${err instanceof Error ? err.message : String(err)}`,
+      `baton wait interrupted: ${err instanceof Error ? err.message : String(err)}`,
     );
     return 130;
   }
@@ -437,7 +437,7 @@ export async function runCli(argv: string[]): Promise<number> {
         : "server stays live until Close Server or --close";
 
   console.error(
-    `diffy decision (${decision.decision}, round ${decision.roundNumber}): ${displayUrl} (${phaseNote})`,
+    `baton decision (${decision.decision}, round ${decision.roundNumber}): ${displayUrl} (${phaseNote})`,
   );
 
   if (v.json) {

@@ -68,7 +68,7 @@ describe("security helpers", () => {
 
 describe("SessionStore", () => {
   it("persists sessions, rounds, patches, and content-hashed assets", () => {
-    const dir = mkdtempSync(join(tmpdir(), "diffy-store-"));
+    const dir = mkdtempSync(join(tmpdir(), "baton-store-"));
     try {
       const store = new SessionStore(dir);
       const id = "demo-1234";

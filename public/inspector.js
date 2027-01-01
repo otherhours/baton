@@ -1,19 +1,19 @@
 (() => {
-  if (window.__DIFFY_INSPECTOR_ACTIVE__) return;
-  window.__DIFFY_INSPECTOR_ACTIVE__ = true;
+  if (window.__BATON_INSPECTOR_ACTIVE__) return;
+  window.__BATON_INSPECTOR_ACTIVE__ = true;
 
   const scriptEl = document.currentScript;
   if (!scriptEl || !scriptEl.src) return;
   const scriptUrl = new URL(scriptEl.src);
-  const diffyOrigin = scriptUrl.origin;
+  const batonOrigin = scriptUrl.origin;
   const sessionId = scriptUrl.searchParams.get("session") || "";
   const token = scriptUrl.searchParams.get("token") || "";
   const targetOrigin = scriptUrl.searchParams.get("target") || window.location.origin;
 
   if (!sessionId || !token) return;
 
-  const apiBase = `${diffyOrigin}/api/sessions/${encodeURIComponent(sessionId)}`;
-  const reviewUrl = `${diffyOrigin}/s/${encodeURIComponent(sessionId)}`;
+  const apiBase = `${batonOrigin}/api/sessions/${encodeURIComponent(sessionId)}`;
+  const reviewUrl = `${batonOrigin}/s/${encodeURIComponent(sessionId)}`;
 
   const STYLE_KEYS = [
     "display",
@@ -42,7 +42,7 @@
   let activePulseTimer = null;
 
   const host = document.createElement("div");
-  host.setAttribute("data-diffy-inspector", "1");
+  host.setAttribute("data-baton-inspector", "1");
   host.style.cssText = "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
   document.documentElement.appendChild(host);
 
@@ -195,7 +195,7 @@
       </div>
     </div>
     <div class="pill" id="pill">
-      <span style="font-weight:700;font-family:ui-monospace,monospace;">diffy</span>
+      <span style="font-weight:700;font-family:ui-monospace,monospace;">baton</span>
       <button type="button" id="btn-inspect" title="Toggle inspect mode (Alt+Shift+C)">Inspect</button>
       <button type="button" id="btn-pins">Pins (0)</button>
       <span id="off-route" class="warn" hidden></span>
@@ -616,7 +616,7 @@
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-diffy-token": token,
+        "x-baton-token": token,
       },
       body: JSON.stringify({
         surface: "dom",
@@ -651,7 +651,7 @@
   observer.observe(document.documentElement, { childList: true, subtree: true, attributes: false });
 
   window.addEventListener("message", (event) => {
-    if (event.data?.type === "diffy:focus") {
+    if (event.data?.type === "baton:focus") {
       const ann = annotations.find((a) => a.id === event.data.id);
       if (ann?.dom) {
         const el = findElementForDom(ann.dom);
@@ -701,6 +701,6 @@
   connectSse();
 
   if (window.parent && window.parent !== window) {
-    window.parent.postMessage({ type: "diffy:ready", sessionId, route: currentRoute() }, "*");
+    window.parent.postMessage({ type: "baton:ready", sessionId, route: currentRoute() }, "*");
   }
 })();

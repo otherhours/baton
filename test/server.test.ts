@@ -22,11 +22,11 @@ function makeTempGitRepo(prefix: string): string {
   return dir;
 }
 
-describe("diffy server v2", () => {
+describe("baton server v2", () => {
   it("enforces token/Origin auth, supports 2-round delta + verdicts, and isolates concurrent repos", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "diffy-data-"));
-    const repoA = makeTempGitRepo("diffy-repo-a-");
-    const repoB = makeTempGitRepo("diffy-repo-b-");
+    const dataDir = mkdtempSync(join(tmpdir(), "baton-data-"));
+    const repoA = makeTempGitRepo("baton-repo-a-");
+    const repoB = makeTempGitRepo("baton-repo-b-");
     writeFileSync(join(repoA, "app.ts"), "export const color = 'green';\n");
     writeFileSync(join(repoB, "app.ts"), "export const count = 42;\n");
 
@@ -42,12 +42,12 @@ describe("diffy server v2", () => {
       const base = `http://127.0.0.1:${running.port}`;
       const authHeaders = {
         "content-type": "application/json",
-        "x-diffy-token": running.token,
+        "x-baton-token": running.token,
       };
 
       // Health never exposes token
       const health = await (await fetch(`${base}/api/health`)).json() as Record<string, unknown>;
-      assert.equal(health.app, "diffy");
+      assert.equal(health.app, "baton");
       assert.equal("token" in health, false);
 
       // Auth blocks unauthenticated shutdown and bad Origin
@@ -200,7 +200,7 @@ describe("diffy server v2", () => {
       assert.match(decision2.agentPrompt, /## Re-opened items/);
 
       // Check CLI --help and traversal rejection
-      const help = spawnSync(process.execPath, [join(rootDir, "diffy.ts"), "--help"], {
+      const help = spawnSync(process.execPath, [join(rootDir, "baton.ts"), "--help"], {
         encoding: "utf8",
       });
       assert.equal(help.status, 0);
@@ -208,7 +208,7 @@ describe("diffy server v2", () => {
 
       const bad = spawnSync(
         process.execPath,
-        [join(rootDir, "diffy.ts"), "--session", "../evil"],
+        [join(rootDir, "baton.ts"), "--session", "../evil"],
         { encoding: "utf8" },
       );
       assert.equal(bad.status, 2);

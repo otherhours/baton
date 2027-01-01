@@ -1,5 +1,5 @@
 {
-  "name": "diffy",
+  "name": "baton",
   "version": "0.2.0",
   "description": "Zero-dependency local cockpit for understanding what your coding agent did and steering it across rounds.",
   "type": "module",
@@ -9,8 +9,8 @@
   },
   "scripts": {
     "start": "node src/server.ts",
-    "diffy": "node src/diffy.ts",
+    "baton": "node src/baton.ts",
     "test": "node --test test/*.test.ts",
-    "smoke": "node src/diffy.ts --help"
+    "smoke": "node src/baton.ts --help"
   }
 }

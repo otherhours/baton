@@ -5,7 +5,7 @@ import { renderTray } from "./renderers/tray.js";
 import { renderVisual } from "./renderers/visual.js";
 import { renderWalkthrough } from "./renderers/walkthrough.js";
 
-const boot = window.__DIFFY_BOOT__ ?? {};
+const boot = window.__BATON_BOOT__ ?? {};
 let currentSessionId = boot.sessionId || "";
 const authToken = boot.token || "";
 
@@ -34,7 +34,7 @@ function sessionApiBase() {
 async function api(path, options = {}) {
   const headers = {
     "content-type": "application/json",
-    ...(authToken ? { "x-diffy-token": authToken } : {}),
+    ...(authToken ? { "x-baton-token": authToken } : {}),
     ...(options.headers ?? {}),
   };
   const res = await fetch(path, { ...options, headers });
@@ -220,7 +220,7 @@ async function jumpToAnnotation(ann) {
     if (ann.dom) {
       const iframe = document.getElementById("live-app-iframe");
       iframe?.contentWindow?.postMessage(
-        { type: "diffy:focus", id: ann.id, selector: ann.dom.selector, route: ann.dom.route },
+        { type: "baton:focus", id: ann.id, selector: ann.dom.selector, route: ann.dom.route },
         "*",
       );
       await api(`${sessionApiBase()}/focus`, {
@@ -329,7 +329,7 @@ function connectSse() {
 
 // Listen for ready handshake from embedded live-app inspector iframe.
 window.addEventListener("message", (event) => {
-  if (event.data?.type === "diffy:ready") {
+  if (event.data?.type === "baton:ready") {
     if (iframeTimer) clearTimeout(iframeTimer);
     iframeTimedOut = false;
   }

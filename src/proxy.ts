@@ -13,7 +13,7 @@ import { isLoopbackHttpUrl } from "./security.ts";
 export interface ProxyStartOptions {
   sessionId: string;
   targetUrl: string;
-  diffyPort: number;
+  batonPort: number;
   token: string;
   insecureLocalhost?: boolean;
 }
@@ -50,9 +50,9 @@ function rewriteSetCookie(cookie: string, isHttpProxy: boolean): string {
 
 function rewriteCspForInspector(
   csp: string,
-  diffyOrigins: string[],
+  batonOrigins: string[],
 ): string {
-  const originList = diffyOrigins.join(" ");
+  const originList = batonOrigins.join(" ");
   const parts = csp
     .split(";")
     .map((p) => p.trim())
@@ -69,7 +69,7 @@ function rewriteCspForInspector(
 
   const defaultSrc = directives.get("default-src") ?? "'self'";
 
-  // Allow framing inside the diffy cockpit UI.
+  // Allow framing inside the baton cockpit UI.
   const frameAncestors = directives.get("frame-ancestors");
   if (frameAncestors) {
     directives.set("frame-ancestors", `${frameAncestors} ${originList}`);
@@ -77,20 +77,20 @@ function rewriteCspForInspector(
     directives.set("frame-ancestors", `'self' ${originList}`);
   }
 
-  // Allow loading inspector.js from diffy.
+  // Allow loading inspector.js from baton.
   const scriptSrc = directives.get("script-src");
   if (scriptSrc) {
-    if (!scriptSrc.includes(diffyOrigins[0])) {
+    if (!scriptSrc.includes(batonOrigins[0])) {
       directives.set("script-src", `${scriptSrc} ${originList}`);
     }
   } else if (directives.has("default-src")) {
     directives.set("script-src", `${defaultSrc} ${originList}`);
   }
 
-  // Allow inspector.js SSE and REST calls back to diffy.
+  // Allow inspector.js SSE and REST calls back to baton.
   const connectSrc = directives.get("connect-src");
   if (connectSrc) {
-    if (!connectSrc.includes(diffyOrigins[0])) {
+    if (!connectSrc.includes(batonOrigins[0])) {
       directives.set("connect-src", `${connectSrc} ${originList}`);
     }
   } else if (directives.has("default-src")) {
@@ -107,7 +107,7 @@ function isFullHtmlDocument(html: string): boolean {
 }
 
 function injectInspectorTag(html: string, scriptTag: string): string {
-  if (html.includes("data-diffy-injected=\"1\"")) return html;
+  if (html.includes("data-baton-injected=\"1\"")) return html;
   const bodyClose = /<\/body\s*>/i.exec(html);
   if (bodyClose) {
     return `${html.slice(0, bodyClose.index)}${scriptTag}\n${html.slice(bodyClose.index)}`;
@@ -120,7 +120,7 @@ function injectInspectorTag(html: string, scriptTag: string): string {
 }
 
 export function buildInspectorSnippetUrl(
-  diffyPort: number,
+  batonPort: number,
   sessionId: string,
   token: string,
   targetOrigin?: string,
@@ -130,7 +130,7 @@ export function buildInspectorSnippetUrl(
     token,
   });
   if (targetOrigin) params.set("target", targetOrigin);
-  return `http://127.0.0.1:${diffyPort}/inspector.js?${params.toString()}`;
+  return `http://127.0.0.1:${batonPort}/inspector.js?${params.toString()}`;
 }
 
 export async function startLoopbackProxy(
@@ -146,9 +146,9 @@ export async function startLoopbackProxy(
   const targetOrigin = target.origin;
   const isHttps = target.protocol === "https:";
   const targetPort = Number(target.port || (isHttps ? 443 : 80));
-  const diffyOrigins = [
-    `http://127.0.0.1:${options.diffyPort}`,
-    `http://localhost:${options.diffyPort}`,
+  const batonOrigins = [
+    `http://127.0.0.1:${options.batonPort}`,
+    `http://localhost:${options.batonPort}`,
   ];
   const openSockets = new Set<Socket>();
 
@@ -246,23 +246,23 @@ export async function startLoopbackProxy(
 
           const origCsp = respHeaders["content-security-policy"];
           if (typeof origCsp === "string" && origCsp.trim()) {
-            respHeaders["x-diffy-original-csp"] = origCsp;
-            respHeaders["content-security-policy"] = rewriteCspForInspector(origCsp, diffyOrigins);
+            respHeaders["x-baton-original-csp"] = origCsp;
+            respHeaders["content-security-policy"] = rewriteCspForInspector(origCsp, batonOrigins);
           } else if (Array.isArray(origCsp) && origCsp.length > 0) {
-            respHeaders["x-diffy-original-csp"] = origCsp.join(", ");
+            respHeaders["x-baton-original-csp"] = origCsp.join(", ");
             respHeaders["content-security-policy"] = origCsp.map((c) =>
-              rewriteCspForInspector(c, diffyOrigins),
+              rewriteCspForInspector(c, batonOrigins),
             );
           }
           delete respHeaders["x-frame-options"];
 
           const srcUrl = buildInspectorSnippetUrl(
-            options.diffyPort,
+            options.batonPort,
             options.sessionId,
             options.token,
             targetOrigin,
           );
-          const scriptTag = `<script data-diffy-injected="1" src="${srcUrl}" defer></script>`;
+          const scriptTag = `<script data-baton-injected="1" src="${srcUrl}" defer></script>`;
           const injected = injectInspectorTag(rawHtml, scriptTag);
           const buf = Buffer.from(injected, "utf8");
           respHeaders["content-length"] = String(buf.byteLength);
@@ -280,7 +280,7 @@ export async function startLoopbackProxy(
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
       }
-      res.end(`diffy proxy could not reach ${targetOrigin}: ${err.message}`);
+      res.end(`baton proxy could not reach ${targetOrigin}: ${err.message}`);
     });
 
     req.on("error", () => upstreamReq.destroy());

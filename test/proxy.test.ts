@@ -66,7 +66,7 @@ describe("loopback reverse proxy", () => {
     const proxy = await startLoopbackProxy({
       sessionId: "s1",
       targetUrl: `http://127.0.0.1:${appPort}/`,
-      diffyPort: 4310,
+      batonPort: 4310,
       token: "tok123",
     });
 
@@ -80,7 +80,7 @@ describe("loopback reverse proxy", () => {
       assert.match(body, /http:\/\/127\.0\.0\.1:4310\/inspector\.js\?session=s1&token=tok123/);
       assert.equal(htmlRes.headers.get("x-frame-options"), null);
       assert.equal(
-        htmlRes.headers.get("x-diffy-original-csp"),
+        htmlRes.headers.get("x-baton-original-csp"),
         "default-src 'self'; script-src 'self'",
       );
       assert.match(htmlRes.headers.get("content-security-policy") ?? "", /frame-ancestors/);
@@ -138,7 +138,7 @@ describe("loopback reverse proxy", () => {
           startLoopbackProxy({
             sessionId: "s1",
             targetUrl: "https://example.com/",
-            diffyPort: 4310,
+            batonPort: 4310,
             token: "tok123",
           }),
         /loopback/,

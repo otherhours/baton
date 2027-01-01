@@ -242,7 +242,7 @@ export async function startReviewServer(
     if (requireToken) {
       const provided = extractRequestToken(req, url);
       if (!provided || !timingSafeTokenEqual(token, provided)) {
-        return { ok: false, status: 403, error: "Invalid or missing X-Diffy-Token" };
+        return { ok: false, status: 403, error: "Invalid or missing X-Baton-Token" };
       }
     }
     return { ok: true, status: 200 };
@@ -440,7 +440,7 @@ export async function startReviewServer(
       const proxy = await proxyManager.ensureProxy({
         sessionId: ctx.record.sessionId,
         targetUrl: ctx.appUrl,
-        diffyPort: activePort,
+        batonPort: activePort,
         token,
         insecureLocalhost: ctx.insecureLocalhost,
       });
@@ -806,8 +806,8 @@ export async function startReviewServer(
       sessionId: targetSession,
       port: activePort,
     }).replace(/</g, "\\u003c");
-    const scriptTag = `<script>window.__DIFFY_BOOT__ = ${bootJson};</script>`;
-    html = html.replace("<!--__DIFFY_BOOT__-->", scriptTag);
+    const scriptTag = `<script>window.__BATON_BOOT__ = ${bootJson};</script>`;
+    html = html.replace("<!--__BATON_BOOT__-->", scriptTag);
     res.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
@@ -1316,7 +1316,7 @@ export async function startReviewServer(
         res.writeHead(204, {
           "access-control-allow-origin": corsOrigin,
           "access-control-allow-methods": "GET, POST, PATCH, DELETE, OPTIONS",
-          "access-control-allow-headers": "content-type, x-diffy-token",
+          "access-control-allow-headers": "content-type, x-baton-token",
           "access-control-max-age": "600",
           vary: "Origin",
         });
@@ -1346,7 +1346,7 @@ export async function startReviewServer(
           200,
           {
             ok: true,
-            app: "diffy",
+            app: "baton",
             version: 2,
             port: activePort,
             sessionCount: sessions.size,
@@ -1448,7 +1448,7 @@ export async function startReviewServer(
   await ensureVisualProxy(initialCtx);
 
   writeRuntimeFile(dataDir, {
-    app: "diffy",
+    app: "baton",
     pid: process.pid,
     port: activePort,
     token,
@@ -1520,7 +1520,7 @@ if (isDirectEntry(import.meta.url)) {
   });
 
   const snap = await running.getSnapshot();
-  console.log(`diffy server listening at ${running.url}/s/${encodeURIComponent(running.defaultSessionId)}`);
+  console.log(`baton server listening at ${running.url}/s/${encodeURIComponent(running.defaultSessionId)}`);
   console.log(
     `Session: ${snap.sessionId} | Round: ${snap.roundNumber} | Base: ${snap.resolvedBaseRef ?? snap.baseRef} | Diff files: ${snap.diffFiles.length}`,
   );
