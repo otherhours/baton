@@ -122,6 +122,60 @@ describe("security helpers", () => {
     assert.equal(isAllowedHostHeader("evil.example:4310", 4310), false);
     assert.equal(isAllowedHostHeader("127.0.0.1:9999", 4310), false);
   });
+
+  it("redacts value only on password/hidden inputs and handles quoting, multiline, and caps", () => {
+    const siblings = sanitizeElementHtml(
+      '<input type=text value="keep"><input type=password value="secret">',
+    );
+    assert.match(siblings, /type=text value="keep"/);
+    assert.match(siblings, /type=password value="\[redacted\]"/);
+    assert.doesNotMatch(siblings, /secret/);
+
+    const optionAndHidden = sanitizeElementHtml(
+      '<option value="usd">USD</option><input type=\'hidden\' value=\'csrf-999\'>',
+    );
+    assert.match(optionAndHidden, /<option value="usd">/);
+    assert.doesNotMatch(optionAndHidden, /csrf-999/);
+    assert.match(optionAndHidden, /value="\[redacted\]"/);
+
+    const valueBeforeType = sanitizeElementHtml(
+      '<input value=unquoted-secret type=password name="pw">',
+    );
+    assert.doesNotMatch(valueBeforeType, /unquoted-secret/);
+    assert.match(valueBeforeType, /value="\[redacted\]"/);
+
+    const multiline = sanitizeElementHtml(
+      '<input\n  name="pw"\n  type = "PASSWORD"\n  value = "line-secret"\n  onfocus="alert(1)"\n/>',
+    );
+    assert.doesNotMatch(multiline, /line-secret/);
+    assert.doesNotMatch(multiline, /onfocus/i);
+    assert.match(multiline, /value="\[redacted\]"/);
+
+    const falsePositives = sanitizeElementHtml(
+      '<input type="text" title="type=password" data-type="password" data-value="keep-data" value="keep-val">',
+    );
+    assert.match(falsePositives, /data-value="keep-data"/);
+    assert.match(falsePositives, /value="keep-val"/);
+
+    const gtInValueAndSlashHandler = sanitizeElementHtml(
+      '<input type="password" value="a>b" name="pw"><img/onerror=alert(1) src="x">',
+    );
+    assert.doesNotMatch(gtInValueAndSlashHandler, /a>b/);
+    assert.doesNotMatch(gtInValueAndSlashHandler, /onerror/i);
+    assert.match(gtInValueAndSlashHandler, /name="pw"/);
+
+    const namedAndText = sanitizeElementHtml(
+      '<div api-key="k_123" data-auth="tok_abc">token=not-an-attr</div>',
+    );
+    assert.doesNotMatch(namedAndText, /k_123/);
+    assert.doesNotMatch(namedAndText, /tok_abc/);
+    assert.match(namedAndText, /api-key="\[redacted\]"/);
+    assert.match(namedAndText, /data-auth="\[redacted\]"/);
+    assert.match(namedAndText, />token=not-an-attr</);
+
+    const capped = sanitizeElementHtml(`<div data-note="${"x".repeat(600)}"></div>`);
+    assert.equal(capped.length, 400);
+  });
 });
 
 describe("SessionStore", () => {

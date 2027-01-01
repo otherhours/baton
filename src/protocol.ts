@@ -1,3 +1,10 @@
+/**
+ * Review surface identifiers for annotations and focus events.
+ * Note: `"diagram"` is retained for schema v2 wire compatibility only; baton
+ * has no interactive diagram review surface (Mermaid fences in Markdown render
+ * as static source blocks, and standalone `.mmd`/`.dot` diagrams are routed to
+ * `plannotator annotate`).
+ */
 export type ReviewSurface = "diff" | "plan" | "diagram" | "dom" | "walkthrough";
 
 export type DecisionKind = "approved" | "annotated" | "dismissed";
@@ -111,6 +118,7 @@ export interface RoundDelta {
   reopenedCount: number;
   newAnnotationCount: number;
   carriedOverAnnotationIds: string[];
+  /** Populated when the previous round's diff patch exceeded the storage cap (not currently surfaced in the UI). */
   previousPatchTruncated?: boolean;
 }
 
@@ -296,6 +304,7 @@ export type SessionEvent =
   | { type: "sessions_changed"; activeSessions: SessionListItem[] }
   | { type: "closed"; sessionId?: string };
 
+/** Valid `ReviewSurface` values accepted on the wire (includes legacy/reserved `"diagram"`). */
 export const VALID_SURFACES = new Set<ReviewSurface>([
   "diff",
   "plan",
