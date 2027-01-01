@@ -1,5 +1,5 @@
 /**
- * Two-way example of an ADE/IDE native diff adapter talking to a running diffy v2 daemon.
+ * Two-way example of an ADE/IDE native diff adapter talking to a running baton v2 daemon.
  *
  * Usage:
  *   node ide-adapter-example.ts [sessionId] [target] [anchor] [comment]
@@ -14,7 +14,7 @@ const positional = args.filter((a) => !a.startsWith("--"));
 const dataDir = resolveDataDir();
 const runtime = readRuntimeFile(dataDir);
 if (!runtime) {
-  console.error(`No diffy runtime.json found in ${dataDir}. Start diffy first.`);
+  console.error(`No baton runtime.json found in ${dataDir}. Start baton first.`);
   process.exit(1);
 }
 
@@ -25,7 +25,7 @@ const { sessions } = (await sessionsRes.json()) as {
 };
 const sessionId = positional[0] ?? sessions[0]?.sessionId;
 if (!sessionId) {
-  console.error("No active diffy sessions found.");
+  console.error("No active baton sessions found.");
   process.exit(1);
 }
 
@@ -42,7 +42,7 @@ if (!listenOnly) {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      "x-diffy-token": runtime.token,
+      "x-baton-token": runtime.token,
     },
     body: JSON.stringify({
       surface: "diff",

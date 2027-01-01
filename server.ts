@@ -31,7 +31,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     once: false,
   });
   const snap = await running.getSnapshot();
-  console.log(`diffy server listening at ${running.url}/s/${encodeURIComponent(running.defaultSessionId)}`);
+  console.log(`baton server listening at ${running.url}/s/${encodeURIComponent(running.defaultSessionId)}`);
   console.log(
     `Session: ${snap.sessionId} | Round: ${snap.roundNumber} | Base: ${snap.resolvedBaseRef ?? snap.baseRef} | Diff files: ${snap.diffFiles.length}`,
   );
