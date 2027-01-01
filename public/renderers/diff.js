@@ -1,10 +1,16 @@
 import { esc } from "../markdown.js";
 
-const KW_RE =
-  /\b(import|export|from|const|let|var|function|async|await|return|if|else|for|of|in|while|class|interface|type|extends|implements|new|try|catch|finally|throw|def|fn|pub|struct|impl|match|SELECT|FROM|WHERE|JOIN|INSERT|UPDATE|DELETE|CREATE|TRUE|FALSE|null|undefined|true|false|None|True|False)\b/g;
+const CODE_EXT_RE =
+  /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|rs|go|java|kt|swift|c|cc|cpp|h|hpp|cs|rb|php|sql|css|scss|less|json|ya?ml|toml|sh|bash|zsh)$/i;
 
-function highlightCodeLine(raw) {
+const KW_RE =
+  /(?<![\w-])(import|export|from|const|let|var|function|async|await|return|if|else|for|of|in|while|class|interface|type|extends|implements|new|try|catch|finally|throw|def|fn|pub|struct|impl|match|SELECT|FROM|WHERE|JOIN|INSERT|UPDATE|DELETE|CREATE|TRUE|FALSE|null|undefined|true|false|None|True|False)(?![\w-])/g;
+
+function highlightCodeLine(raw, filePath) {
   const escaped = esc(raw);
+  if (!CODE_EXT_RE.test(filePath ?? "")) {
+    return escaped;
+  }
   const slots = [];
   const stash = (html) => `\u0000T${slots.push(html) - 1}\u0000`;
   let s = escaped
@@ -49,10 +55,25 @@ export function renderDiff(root, state, ctx) {
 
   const visibleFiles = getVisibleDiffFiles(state, ctx.diffScope);
 
+  let totalAdds = 0;
+  let totalDels = 0;
+  for (const file of visibleFiles) {
+    for (const line of file.lines ?? []) {
+      if (line.kind === "add") totalAdds++;
+      else if (line.kind === "del") totalDels++;
+    }
+  }
+
+  const statSummaryHtml =
+    visibleFiles.length > 0
+      ? `<span class="diff-totals"><span class="stat-add">+${totalAdds}</span><span class="stat-del">-${totalDels}</span></span>`
+      : "";
+
   const metaHtml = `
     <div class="diff-meta">
       <span class="pill">Base: <code>${esc(refLabel)}</code></span>
       <span class="pill">${visibleFiles.length} file${visibleFiles.length === 1 ? "" : "s"} shown</span>
+      ${statSummaryHtml}
       ${filterBar}
     </div>
       ${state.diffFallbackReason ? `<div class="diff-notice">${esc(state.diffFallbackReason)}</div>` : ""}
@@ -77,6 +98,17 @@ export function renderDiff(root, state, ctx) {
     diffAnnsByKey.set(key, list);
   }
 
+  const fileJumpBar =
+    visibleFiles.length > 1
+      ? `<div class="diff-jump-bar" aria-label="Jump to changed file">${visibleFiles
+          .map((f) => {
+            const parts = f.path.split("/");
+            const shortName = parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : f.path;
+            return `<button type="button" class="chip diff-jump-chip" data-jump-file="${esc(f.path)}" title="${esc(f.path)}"><code>${esc(shortName)}</code></button>`;
+          })
+          .join("")}</div>`
+      : "";
+
   const filesHtml = visibleFiles
     .map((file) => {
       const fileDelta = deltaMap.get(file.path);
@@ -86,6 +118,17 @@ export function renderDiff(root, state, ctx) {
           : file.status && file.status !== "modified"
             ? `<span class="chip">${esc(file.status)}</span>`
             : "";
+
+      let adds = 0;
+      let dels = 0;
+      for (const line of file.lines) {
+        if (line.kind === "add") adds++;
+        else if (line.kind === "del") dels++;
+      }
+      const statsHtml =
+        adds > 0 || dels > 0
+          ? `<span class="diff-file-stats" aria-label="${adds} additions, ${dels} deletions">${adds > 0 ? `<span class="stat-add">+${adds}</span>` : ""}${dels > 0 ? `<span class="stat-del">-${dels}</span>` : ""}</span>`
+          : "";
 
       const rows = file.lines
         .map((line) => {
@@ -106,7 +149,7 @@ export function renderDiff(root, state, ctx) {
           const codeHtml =
             line.kind === "hunk"
               ? esc(line.text)
-              : `${esc(prefix)}${highlightCodeLine(line.text)}`;
+              : `<span class="diff-sigil">${esc(prefix)}</span>${highlightCodeLine(line.text, file.path)}`;
 
           const inlineHtml =
             lineAnns.length > 0
@@ -127,7 +170,7 @@ export function renderDiff(root, state, ctx) {
             <tr class="${line.kind} ${isCommentable ? "commentable" : ""} ${lineAnns.length > 0 ? "has-ann" : ""}"
               ${isCommentable ? `tabindex="0" role="button" aria-label="Comment on ${esc(file.path)} ${esc(anchor)}" data-diff-target="${esc(file.path)}" data-diff-anchor="${esc(anchor)}" data-diff-side="${side}" data-diff-line-num="${line.kind === "del" ? line.oldLine ?? "" : line.newLine ?? ""}" data-diff-line-text="${esc(line.text.slice(0, 200))}"` : ""}>
               <td class="ln">${line.oldLine ?? ""}</td>
-              <td class="ln">${line.newLine ?? ""}</td>
+              <td class="ln ln-sep">${line.newLine ?? ""}</td>
               <td class="code">${codeHtml}</td>
             </tr>
             ${inlineHtml}
@@ -138,13 +181,15 @@ export function renderDiff(root, state, ctx) {
       return `
         <div class="diff-file" data-diff-file="${esc(file.path)}">
           <div class="diff-file-head">
-            <span>${esc(file.oldPath && file.renamed ? `${file.oldPath} → ${file.path}` : file.path)}</span>
-            ${badge}
+            <span class="diff-file-path">${esc(file.oldPath && file.renamed ? `${file.oldPath} → ${file.path}` : file.path)}</span>
+            <span class="btn-row">${statsHtml}${badge}</span>
           </div>
-          <table class="diff-table"><tbody>${rows}</tbody></table>
+          <div class="diff-table-wrap">
+            <table class="diff-table"><colgroup><col class="col-ln" /><col class="col-ln" /><col /></colgroup><tbody>${rows}</tbody></table>
+          </div>
         </div>`;
     })
     .join("");
 
-  root.innerHTML = metaHtml + filesHtml;
+  root.innerHTML = metaHtml + fileJumpBar + filesHtml;
 }

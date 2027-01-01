@@ -43,7 +43,7 @@ function renderEmptyChecklist(state) {
   if (state.visual) {
     const label = state.visual.appUrl ? "Live app inspector" : "Before / after visual";
     rows.push(
-      `<button type="button" class="checklist-row" data-tab="visual"><span>${label}</span><span class="checklist-meta">Pin feedback →</span></button>`,
+      `<button type="button" class="checklist-row" data-tab="visual"><span>${label}</span><span class="checklist-meta" style="display:inline-flex;align-items:center;gap:4px">Pin feedback<svg class="ui-icon ui-icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9m0 0-3.2-3.2M12.5 8l-3.2 3.2"/></svg></span></button>`,
     );
   }
   const diffCount = (state.diffFiles ?? []).length;
