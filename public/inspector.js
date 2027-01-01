@@ -59,8 +59,8 @@
       .highlight {
         position: fixed;
         pointer-events: none;
-        border: 2px solid #2563eb;
-        background: rgba(37, 99, 235, 0.14);
+        border: 2px solid #c44522;
+        background: rgba(196, 69, 34, 0.14);
         border-radius: 4px;
         display: none;
         z-index: 2;
@@ -68,8 +68,8 @@
       .pulse {
         position: fixed;
         pointer-events: none;
-        border: 3px solid #f59e0b;
-        background: rgba(245, 158, 11, 0.18);
+        border: 3px solid #d97706;
+        background: rgba(217, 119, 6, 0.18);
         border-radius: 6px;
         display: none;
         z-index: 4;
@@ -77,8 +77,8 @@
       .tooltip {
         position: fixed;
         pointer-events: none;
-        background: #111827;
-        color: #f9fafb;
+        background: #1b1814;
+        color: #f4efe6;
         font-size: 11px;
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         padding: 3px 7px;
@@ -96,9 +96,9 @@
         width: 22px;
         height: 22px;
         border-radius: 999px;
-        background: #2563eb;
-        color: #fff;
-        border: 2px solid #fff;
+        background: #c44522;
+        color: #ffffff;
+        border: 2px solid #fffdf9;
         font-size: 11px;
         font-weight: 700;
         display: flex;
@@ -110,10 +110,10 @@
         box-shadow: 0 2px 6px rgba(0,0,0,0.28);
         z-index: 2;
       }
-      .pin.accepted { background: #15803d; }
-      .pin.addressed { background: #0f766e; }
-      .pin.deferred { background: #6b7280; }
-      .pin.reopened, .pin.disputed { background: #d97706; }
+      .pin.accepted { background: #166534; color: #ffffff; }
+      .pin.addressed { background: #0f766e; color: #ffffff; }
+      .pin.deferred { background: #5c5449; color: #ffffff; }
+      .pin.reopened, .pin.disputed { background: #fbbf24; color: #141210; }
       .pill {
         position: fixed;
         right: 16px;
@@ -124,8 +124,8 @@
         gap: 6px;
         padding: 6px 10px;
         border-radius: 999px;
-        background: #111827;
-        color: #f9fafb;
+        background: #1b1814;
+        color: #f4efe6;
         font-size: 12px;
         box-shadow: 0 6px 20px rgba(0,0,0,0.3);
         z-index: 10;
@@ -197,7 +197,7 @@
         color: #111827;
         cursor: pointer;
       }
-      .pop-actions button.save { background: #2563eb; border-color: #2563eb; color: #fff; }
+      .pop-actions button.save { background: #c44522; border-color: #c44522; color: #fff; }
       .pins-layer { position: fixed; inset: 0; pointer-events: none; z-index: 1; }
     </style>
     <div class="pins-layer" id="pins-layer"></div>

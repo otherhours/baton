@@ -4,7 +4,15 @@ import { renderPlan } from "./renderers/plan.js";
 import { renderTray } from "./renderers/tray.js";
 import { renderWalkthrough } from "./renderers/walkthrough.js";
 import { getApproveConfirmationMessage } from "./state.js";
-import { announce, flashEl, jumpToAnnotation, setClosedUi } from "./views.js";
+import {
+  announce,
+  clearToast,
+  flashEl,
+  jumpToAnnotation,
+  setClosedUi,
+  showConfirmToast,
+  showToast,
+} from "./views.js";
 
 export function buildPinComposer({ clientX, clientY, rect, target }) {
   const xPct = Number((((clientX - rect.left) / rect.width) * 100).toFixed(1));
@@ -49,6 +57,27 @@ export function buildDiffComposer(dataset) {
   };
 }
 
+function closeSessionMenu() {
+  const menu = document.getElementById("session-menu");
+  if (menu) menu.open = false;
+}
+
+function clearSavedNotes(sessionId) {
+  try {
+    sessionStorage.removeItem(`baton:notes:${sessionId}`);
+  } catch {}
+}
+
+async function runSafe(label, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    showToast(`${label} failed: ${detail}`, { tone: "error", durationMs: 6000 });
+    return undefined;
+  }
+}
+
 export function createClickHandler({
   ui,
   apiClient,
@@ -65,7 +94,29 @@ export function createClickHandler({
   resetUiForSessionSwitch,
   saveActiveComposer,
 }) {
+  let lastComposerTrigger = null;
+
   return async function handleClick(event) {
+    const menu = document.getElementById("session-menu");
+    if (menu?.open && !event.target.closest?.("#session-menu")) {
+      menu.open = false;
+    }
+
+    if (event.target.id === "shortcut-btn") {
+      const modal = document.getElementById("shortcut-modal");
+      if (modal) {
+        modal.hidden = false;
+        document.getElementById("shortcut-close")?.focus?.();
+      }
+      return;
+    }
+    if (event.target.id === "shortcut-close" || event.target.id === "shortcut-modal") {
+      const modal = document.getElementById("shortcut-modal");
+      if (modal) modal.hidden = true;
+      document.getElementById("shortcut-btn")?.focus?.();
+      return;
+    }
+
     const tabBtn = event.target.closest("[data-tab]");
     if (tabBtn) return activateTab(tabBtn.dataset.tab);
 
@@ -74,6 +125,7 @@ export function createClickHandler({
       ui.trayFilter = filterBtn.dataset.trayFilter;
       ui.annCursor = -1;
       renderTray(ui.state, renderContext());
+      announce(`Showing ${filterBtn.textContent.trim()} annotations.`);
       return;
     }
 
@@ -115,14 +167,14 @@ export function createClickHandler({
       return;
     }
 
-    if (event.target.id === "export-btn" || event.target.closest("[data-export-md]")) {
+    if (event.target.closest("#export-btn") || event.target.closest("[data-export-md]")) {
       const a = document.createElement("a");
       a.href = buildExportUrl(ui.currentSessionId, "md");
       a.download = `baton-${ui.currentSessionId}.md`;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      announce("Exported Markdown review report.");
+      showToast("Exported Markdown review report.");
       return;
     }
 
@@ -158,7 +210,10 @@ export function createClickHandler({
       await navigator.clipboard?.writeText(copyBtn.dataset.copyText).catch(() => {});
       const old = copyBtn.textContent;
       copyBtn.textContent = "Copied!";
-      setTimeout(() => { copyBtn.textContent = old; }, 1200);
+      announce("Copied to clipboard.");
+      setTimeout(() => {
+        copyBtn.textContent = old;
+      }, 1200);
       return;
     }
 
@@ -176,15 +231,17 @@ export function createClickHandler({
     }
 
     if (event.target.id === "return-live-round") {
-      ui.viewingRound = null;
-      ui.state = await apiClient.getSession(ui.currentSessionId);
-      syncDefaultDiffScope();
-      seedSettledDefaults();
-      renderAll();
+      await runSafe("Loading current round", async () => {
+        ui.viewingRound = null;
+        ui.state = await apiClient.getSession(ui.currentSessionId);
+        syncDefaultDiffScope();
+        seedSettledDefaults();
+        renderAll();
+      });
       return;
     }
 
-    if (event.target.id === "toggle-output") {
+    if (event.target.closest("#toggle-output")) {
       ui.showOutput = !ui.showOutput;
       renderTray(ui.state, renderContext());
       return;
@@ -197,32 +254,85 @@ export function createClickHandler({
       return;
     }
 
-    if (event.target.id === "close-session-btn") {
-      await apiClient.closeSession(ui.currentSessionId);
-      const listRes = await apiClient.listSessions().catch(() => ({ sessions: [] }));
-      const remaining = (listRes.sessions ?? []).filter((s) => s.sessionId !== ui.currentSessionId);
-      if (remaining.length > 0) {
-        ui.currentSessionId = remaining[0].sessionId;
-        resetUiForSessionSwitch();
-        history.replaceState(null, "", `/s/${encodeURIComponent(ui.currentSessionId)}`);
-        sse.connect();
-      } else {
-        sse.close();
-        setClosedUi();
-      }
+    if (event.target.closest("#close-session-btn")) {
+      closeSessionMenu();
+      showConfirmToast("Close this repository session? Saved rounds remain on disk.", {
+        confirmLabel: "Close Session",
+        danger: true,
+        onConfirm: async () => {
+          await runSafe("Closing session", async () => {
+            await apiClient.closeSession(ui.currentSessionId);
+            const listRes = await apiClient.listSessions().catch(() => ({ sessions: [] }));
+            const remaining = (listRes.sessions ?? []).filter((s) => s.sessionId !== ui.currentSessionId);
+            if (remaining.length > 0) {
+              ui.currentSessionId = remaining[0].sessionId;
+              resetUiForSessionSwitch();
+              history.replaceState(null, "", `/s/${encodeURIComponent(ui.currentSessionId)}`);
+              sse.connect();
+            } else {
+              sse.close();
+              setClosedUi();
+            }
+          });
+        },
+      });
       return;
     }
 
-    if (event.target.id === "close-server-btn") {
-      if (!window.confirm("Stop the baton daemon and close ALL active sessions?")) return;
-      await apiClient.shutdown();
+    if (event.target.closest("#close-server-btn")) {
+      closeSessionMenu();
+      showConfirmToast("Stop the local baton server and close all active sessions?", {
+        confirmLabel: "Close Server",
+        danger: true,
+        onConfirm: async () => {
+          await runSafe("Closing server", async () => {
+            await apiClient.shutdown();
+          });
+        },
+      });
       return;
     }
 
     if (isReadOnly()) return;
 
+    if (event.target.closest("#reset-btn")) {
+      closeSessionMenu();
+      showConfirmToast("Reset draft annotations, answers, and round history for this session?", {
+        confirmLabel: "Reset Drafts",
+        danger: true,
+        onConfirm: async () => {
+          await runSafe("Resetting session", async () => {
+            answerSaver.clear();
+            await apiClient.postReset(ui.currentSessionId);
+            const notesEl = document.getElementById("summary-notes");
+            if (notesEl) notesEl.value = "";
+            clearSavedNotes(ui.currentSessionId);
+            showToast("Round drafts reset.");
+          });
+        },
+      });
+      return;
+    }
+
+    if (event.target.closest("[data-accept-all-fixed]")) {
+      const toAccept = (ui.state?.annotations ?? []).filter(
+        (a) => ui.state?.resolutions?.[a.id]?.verdict === "fixed" && a.status !== "accepted",
+      );
+      if (toAccept.length === 0) return;
+      await runSafe("Accepting fixed annotations", async () => {
+        await Promise.all(
+          toAccept.map((a) =>
+            apiClient.patchAnnotation(ui.currentSessionId, a.id, { status: "accepted" }),
+          ),
+        );
+        showToast(`Accepted ${toAccept.length} fixed annotation${toAccept.length === 1 ? "" : "s"}.`);
+      });
+      return;
+    }
+
     const pinStage = event.target.closest("[data-pin-stage]");
     if (pinStage && !event.target.closest(".pin-marker")) {
+      lastComposerTrigger = pinStage;
       ui.activeComposer = buildPinComposer({
         clientX: event.clientX,
         clientY: event.clientY,
@@ -236,6 +346,7 @@ export function createClickHandler({
 
     const walkBtn = event.target.closest("[data-walkthrough-comment]");
     if (walkBtn) {
+      lastComposerTrigger = walkBtn;
       ui.activeComposer = buildWalkthroughComposer(walkBtn.dataset);
       renderWalkthrough(document.getElementById("tab-walkthrough"), ui.state, renderContext());
       document.getElementById("composer-text")?.focus();
@@ -244,6 +355,7 @@ export function createClickHandler({
 
     const planBtn = event.target.closest("[data-plan-comment]");
     if (planBtn) {
+      lastComposerTrigger = planBtn;
       ui.activeComposer = buildPlanComposer(ui.state.planPath, planBtn.dataset.planComment);
       renderPlan(document.getElementById("tab-plan"), ui.state, renderContext());
       document.getElementById("composer-text")?.focus();
@@ -252,6 +364,7 @@ export function createClickHandler({
 
     const diffRow = event.target.closest("[data-diff-target]");
     if (diffRow) {
+      lastComposerTrigger = diffRow;
       ui.activeComposer = buildDiffComposer(diffRow.dataset);
       renderDiff(document.getElementById("tab-diff"), ui.state, renderContext());
       document.getElementById("composer-text")?.focus();
@@ -276,8 +389,11 @@ export function createClickHandler({
     if (saveEditBtn) {
       const nextComment = document.getElementById("edit-ann-text")?.value?.trim();
       if (nextComment) {
-        await apiClient.patchAnnotation(ui.currentSessionId, saveEditBtn.dataset.saveEditAnn, {
-          comment: nextComment,
+        await runSafe("Updating annotation", async () => {
+          await apiClient.patchAnnotation(ui.currentSessionId, saveEditBtn.dataset.saveEditAnn, {
+            comment: nextComment,
+          });
+          announce("Annotation updated.");
         });
       }
       ui.editingAnnId = null;
@@ -288,6 +404,8 @@ export function createClickHandler({
     if (event.target.id === "composer-cancel") {
       ui.activeComposer = null;
       renderAll();
+      lastComposerTrigger?.focus?.();
+      lastComposerTrigger = null;
       return;
     }
 
@@ -295,37 +413,79 @@ export function createClickHandler({
 
     const statusBtn = event.target.closest("[data-ann-status]");
     if (statusBtn) {
-      await apiClient.patchAnnotation(ui.currentSessionId, statusBtn.dataset.annId, {
-        status: statusBtn.dataset.annStatus,
+      await runSafe("Updating status", async () => {
+        await apiClient.patchAnnotation(ui.currentSessionId, statusBtn.dataset.annId, {
+          status: statusBtn.dataset.annStatus,
+        });
+        announce(`Marked annotation as ${statusBtn.dataset.annStatus}.`);
       });
       return;
     }
 
     const delBtn = event.target.closest("[data-del-id]");
     if (delBtn) {
-      await apiClient.deleteAnnotation(ui.currentSessionId, delBtn.dataset.delId);
+      const removed = ui.state?.annotations.find((a) => a.id === delBtn.dataset.delId);
+      await runSafe("Removing annotation", async () => {
+        await apiClient.deleteAnnotation(ui.currentSessionId, delBtn.dataset.delId);
+        if (removed) {
+          showToast("Annotation removed.", {
+            actionLabel: "Undo",
+            durationMs: 6000,
+            onAction: async () => {
+              await runSafe("Restoring annotation", async () => {
+                await apiClient.postAnnotation(ui.currentSessionId, {
+                  surface: removed.surface,
+                  target: removed.target,
+                  anchor: removed.anchor,
+                  comment: removed.comment,
+                  side: removed.side,
+                  xPct: removed.xPct,
+                  yPct: removed.yPct,
+                  diffLineStart: removed.diffLineStart,
+                  diffLineText: removed.diffLineText,
+                  dom: removed.dom,
+                  source: removed.source,
+                });
+                announce("Annotation restored.");
+              });
+            },
+          });
+        } else {
+          announce("Annotation removed.");
+        }
+      });
       return;
     }
 
     const decisionBtn = event.target.closest("[data-decision]");
     if (decisionBtn) {
       const decision = decisionBtn.dataset.decision;
-      if (decision !== "dismissed") await answerSaver.flushAll();
+      const submitDecision = async () => {
+        await runSafe("Submitting decision", async () => {
+          if (decision !== "dismissed") await answerSaver.flushAll();
+          const notes = document.getElementById("summary-notes")?.value ?? "";
+          await apiClient.postSubmit(ui.currentSessionId, { decision, notes });
+          clearSavedNotes(ui.currentSessionId);
+          clearToast();
+          renderTray(ui.state, renderContext());
+          if (decision === "annotated") {
+            showToast("Feedback sent. Waiting for the agent to apply edits.");
+          } else if (decision === "approved") {
+            showToast("Round approved.");
+          } else {
+            showToast("Review dismissed.");
+          }
+        });
+      };
+
       if (decision === "approved") {
         const msg = getApproveConfirmationMessage(ui.state);
-        if (msg && !window.confirm(msg)) return;
+        if (msg) {
+          showConfirmToast(msg, { confirmLabel: "Approve Anyway", onConfirm: submitDecision });
+          return;
+        }
       }
-      const notes = document.getElementById("summary-notes").value;
-      await apiClient.postSubmit(ui.currentSessionId, { decision, notes });
-      ui.showOutput = true;
-      renderTray(ui.state, renderContext());
-      return;
-    }
-
-    if (event.target.id === "reset-btn") {
-      answerSaver.clear();
-      await apiClient.postReset(ui.currentSessionId);
-      document.getElementById("summary-notes").value = "";
+      await submitDecision();
     }
   };
 }
