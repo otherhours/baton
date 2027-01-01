@@ -1,7 +1,7 @@
 import { esc } from "./markdown.js";
-import { renderDiff } from "./renderers/diff.js";
+import { getVisibleDiffFiles, renderDiff } from "./renderers/diff.js";
 import { renderPlan } from "./renderers/plan.js";
-import { renderTray } from "./renderers/tray.js";
+import { filterAnnotations, renderTray } from "./renderers/tray.js";
 import { renderVisual } from "./renderers/visual.js";
 import { renderWalkthrough } from "./renderers/walkthrough.js";
 
@@ -19,16 +19,34 @@ let visualMode = "side";
 let liveMode = "iframe";
 let sliderPct = 50;
 let diffScope = "all";
+let diffScopeUserChosen = false;
+let lastSeenRound = null;
 let trayFilter = "all";
 let didAutoSelect = false;
 let eventSource = null;
 let iframeTimer = null;
 let iframeTimedOut = false;
+let lastMountedProxyUrl = null;
+const iframeReadyByUrl = new Set();
 let annCursor = -1;
 let fileCursor = -1;
 
+const pendingAnswerTimers = new Map();
+const dirtyQuestionIds = new Set();
+const seededDefaultIds = new Set();
+const inflightAnswerSaves = new Set();
+const draftQuestionValues = new Map(); // qid -> { text?: string, note?: string }
+const questionDraftVersions = new Map(); // qid -> monotonic integer
+
 function sessionApiBase() {
   return `/api/sessions/${encodeURIComponent(currentSessionId)}`;
+}
+
+function isReadOnly() {
+  if (!state) return false;
+  if (state.isHistorical) return true;
+  const latest = state.rounds?.[state.rounds.length - 1]?.roundNumber;
+  return viewingRound !== null && latest !== undefined && viewingRound !== latest;
 }
 
 async function api(path, options = {}) {
@@ -45,27 +63,122 @@ async function api(path, options = {}) {
   return res.json();
 }
 
+function clearPendingAnswerState() {
+  for (const timer of pendingAnswerTimers.values()) clearTimeout(timer);
+  pendingAnswerTimers.clear();
+  dirtyQuestionIds.clear();
+  seededDefaultIds.clear();
+  draftQuestionValues.clear();
+  questionDraftVersions.clear();
+}
+
+function resetUiStateForSessionSwitch() {
+  clearPendingAnswerState();
+  if (iframeTimer) {
+    clearTimeout(iframeTimer);
+    iframeTimer = null;
+  }
+  viewingRound = null;
+  activeComposer = null;
+  showOutput = false;
+  diffScope = "all";
+  diffScopeUserChosen = false;
+  lastSeenRound = null;
+  trayFilter = "all";
+  didAutoSelect = false;
+  iframeTimedOut = false;
+  lastMountedProxyUrl = null;
+  iframeReadyByUrl.clear();
+  annCursor = -1;
+  fileCursor = -1;
+  const notesEl = document.getElementById("summary-notes");
+  if (notesEl) notesEl.value = "";
+}
+
+function syncDefaultDiffScope() {
+  if (!state) return;
+  if (lastSeenRound !== null && state.roundNumber !== lastSeenRound) {
+    diffScopeUserChosen = false;
+  }
+  lastSeenRound = state.roundNumber;
+  if (!diffScopeUserChosen) {
+    diffScope = state.deltaFromPrevious && state.roundNumber > 1 ? "delta" : "all";
+  }
+}
+
+function seedSettledDefaults() {
+  if (!state || isReadOnly()) return;
+  const now = new Date().toISOString();
+  for (const q of state.questions ?? []) {
+    if (
+      q.settled &&
+      Array.isArray(q.defaultSelected) &&
+      q.defaultSelected.length > 0 &&
+      !state.answers[q.id]
+    ) {
+      state.answers[q.id] = {
+        questionId: q.id,
+        selected: [...q.defaultSelected],
+        updatedAt: now,
+      };
+      seededDefaultIds.add(q.id);
+    }
+  }
+}
+
+function updateHandshakeNotice() {
+  const noticeEl = document.getElementById("live-handshake-notice");
+  if (!noticeEl) return;
+  const proxyUrl = state?.visual?.proxyUrl;
+  const show = Boolean(
+    state?.visual?.appUrl &&
+      proxyUrl &&
+      !state?.visual?.proxyError &&
+      liveMode === "iframe" &&
+      iframeTimedOut &&
+      !iframeReadyByUrl.has(proxyUrl),
+  );
+  noticeEl.hidden = !show;
+}
+
+function scheduleIframeHandshakeCheck() {
+  if (iframeTimer) {
+    clearTimeout(iframeTimer);
+    iframeTimer = null;
+  }
+  const proxyUrl = state?.visual?.proxyUrl;
+  if (!proxyUrl || liveMode !== "iframe" || state?.visual?.proxyError) {
+    iframeTimedOut = false;
+    updateHandshakeNotice();
+    return;
+  }
+  if (iframeReadyByUrl.has(proxyUrl)) {
+    iframeTimedOut = false;
+    updateHandshakeNotice();
+    return;
+  }
+  iframeTimedOut = false;
+  updateHandshakeNotice();
+  iframeTimer = setTimeout(() => {
+    if (state?.visual?.proxyUrl !== proxyUrl || liveMode !== "iframe") return;
+    if (iframeReadyByUrl.has(proxyUrl)) return;
+    iframeTimedOut = true;
+    updateHandshakeNotice();
+  }, 2500);
+}
+
 function setActiveTab(name) {
   activeTab = name;
   document.querySelectorAll(".tab").forEach((el) => {
     el.classList.toggle("active", el.dataset.tab === name);
   });
-  ["walkthrough", "visual", "plan", "diff", "diagram"].forEach((tab) => {
+  ["walkthrough", "visual", "plan", "diff"].forEach((tab) => {
     const el = document.getElementById(`tab-${tab}`);
     if (el) el.hidden = tab !== name;
   });
   if (name === "visual" && state?.visual?.proxyUrl && liveMode === "iframe") {
     scheduleIframeHandshakeCheck();
   }
-}
-
-function scheduleIframeHandshakeCheck() {
-  if (iframeTimer) clearTimeout(iframeTimer);
-  iframeTimedOut = false;
-  iframeTimer = setTimeout(() => {
-    iframeTimedOut = true;
-    if (activeTab === "visual") renderVisualSurface();
-  }, 2500);
 }
 
 function renderComposer(c) {
@@ -82,6 +195,91 @@ function renderComposer(c) {
     </div>`;
 }
 
+function captureDraftInputs() {
+  const active = document.activeElement;
+  const composerEl = document.getElementById("composer-text");
+  const composer = composerEl
+    ? {
+        value: composerEl.value,
+        focused: active === composerEl,
+        start: composerEl.selectionStart,
+        end: composerEl.selectionEnd,
+      }
+    : null;
+
+  let focusedQuestion = null;
+  if (active?.dataset?.questionText) {
+    focusedQuestion = {
+      kind: "text",
+      qid: active.dataset.questionText,
+      start: active.selectionStart,
+      end: active.selectionEnd,
+    };
+  } else if (active?.dataset?.questionNote) {
+    focusedQuestion = {
+      kind: "note",
+      qid: active.dataset.questionNote,
+      start: active.selectionStart,
+      end: active.selectionEnd,
+    };
+  }
+
+  for (const [qid, draft] of draftQuestionValues.entries()) {
+    const textEl = document.querySelector(`[data-question-text="${CSS.escape(qid)}"]`);
+    if (textEl && draft.text !== undefined) draft.text = textEl.value;
+    const noteEl = document.querySelector(`[data-question-note="${CSS.escape(qid)}"]`);
+    if (noteEl && draft.note !== undefined) draft.note = noteEl.value;
+  }
+
+  return { composer, focusedQuestion };
+}
+
+function restoreDraftInputs(snapshot) {
+  if (!snapshot) return;
+  if (snapshot.composer) {
+    const composerEl = document.getElementById("composer-text");
+    if (composerEl) {
+      composerEl.value = snapshot.composer.value;
+      if (snapshot.composer.focused) {
+        composerEl.focus();
+        if (typeof snapshot.composer.start === "number" && typeof snapshot.composer.end === "number") {
+          try {
+            composerEl.setSelectionRange(snapshot.composer.start, snapshot.composer.end);
+          } catch {}
+        }
+      }
+    }
+  }
+
+  for (const [qid, draft] of draftQuestionValues.entries()) {
+    if (draft.text !== undefined) {
+      const textEl = document.querySelector(`[data-question-text="${CSS.escape(qid)}"]`);
+      if (textEl) textEl.value = draft.text;
+    }
+    if (draft.note !== undefined) {
+      const noteEl = document.querySelector(`[data-question-note="${CSS.escape(qid)}"]`);
+      if (noteEl) noteEl.value = draft.note;
+    }
+  }
+
+  if (snapshot.focusedQuestion) {
+    const fq = snapshot.focusedQuestion;
+    const selector =
+      fq.kind === "text"
+        ? `[data-question-text="${CSS.escape(fq.qid)}"]`
+        : `[data-question-note="${CSS.escape(fq.qid)}"]`;
+    const el = document.querySelector(selector);
+    if (el) {
+      el.focus();
+      if (typeof fq.start === "number" && typeof fq.end === "number") {
+        try {
+          el.setSelectionRange(fq.start, fq.end);
+        } catch {}
+      }
+    }
+  }
+}
+
 function renderContext() {
   return {
     activeComposer,
@@ -94,40 +292,8 @@ function renderContext() {
     showOutput,
     outputMode,
     iframeTimedOut,
+    isReadOnly: isReadOnly(),
   };
-}
-
-function renderDiagram() {
-  const btn = document.getElementById("diagram-tab-btn");
-  const root = document.getElementById("tab-diagram");
-  if (!state?.diagram) {
-    btn.hidden = true;
-    root.innerHTML = "";
-    return;
-  }
-  btn.hidden = false;
-  const lines = state.diagram.content.split(/\r?\n/);
-  const annCount = state.annotations.filter((a) => a.surface === "diagram").length;
-  const composerHtml =
-    activeComposer && activeComposer.surface === "diagram" ? renderComposer(activeComposer) : "";
-  root.innerHTML = `
-    <div class="surface-note">
-      <strong>Diagram source:</strong> <code>${esc(state.diagram.path)}</code> (${annCount} note${annCount === 1 ? "" : "s"}). Click any line to comment.
-    </div>
-    ${composerHtml}
-    <div class="diff-file">
-      <table class="diff-table"><tbody>
-        ${lines
-          .map(
-            (line, i) => `
-            <tr class="commentable" data-diagram-line="line ${i + 1}">
-              <td class="ln">${i + 1}</td>
-              <td class="code">${esc(line)}</td>
-            </tr>`,
-          )
-          .join("")}
-      </tbody></table>
-    </div>`;
 }
 
 function renderHeaderSelectors() {
@@ -160,29 +326,53 @@ function renderHeaderSelectors() {
     roundSel.hidden = true;
   }
 
+  const readOnly = isReadOnly();
+  const resetBtn = document.getElementById("reset-btn");
+  if (resetBtn) resetBtn.disabled = readOnly;
+
   const histBanner = document.getElementById("history-banner");
-  if (viewingRound !== null && state && viewingRound !== state.rounds[state.rounds.length - 1]?.roundNumber) {
+  if (readOnly && state) {
+    const shownRound = viewingRound ?? state.roundNumber;
     histBanner.hidden = false;
-    histBanner.innerHTML = `<span>Viewing historical Round ${viewingRound} (read-only snapshot).</span><button type="button" class="ghost" id="return-live-round">Return to current round</button>`;
+    histBanner.innerHTML = `<span>Viewing historical Round ${shownRound} (read-only snapshot).</span><button type="button" class="ghost" id="return-live-round">Return to current round</button>`;
   } else {
     histBanner.hidden = true;
   }
 }
 
 function renderVisualSurface() {
+  const draft = captureDraftInputs();
+  const nextProxyUrl = state?.visual?.proxyUrl ?? null;
+  const proxyChanged = nextProxyUrl !== lastMountedProxyUrl;
   renderVisual(document.getElementById("tab-visual"), state, renderContext());
+  restoreDraftInputs(draft);
+  if (proxyChanged) {
+    lastMountedProxyUrl = nextProxyUrl;
+    if (activeTab === "visual" && liveMode === "iframe") {
+      scheduleIframeHandshakeCheck();
+    }
+  }
 }
 
 function renderAll() {
   if (!state) return;
+  const draft = captureDraftInputs();
   renderHeaderSelectors();
   const ctx = renderContext();
   renderWalkthrough(document.getElementById("tab-walkthrough"), state, ctx);
-  renderVisualSurface();
+  const nextProxyUrl = state.visual?.proxyUrl ?? null;
+  const proxyChanged = nextProxyUrl !== lastMountedProxyUrl;
+  renderVisual(document.getElementById("tab-visual"), state, ctx);
+  if (proxyChanged) {
+    lastMountedProxyUrl = nextProxyUrl;
+    if (activeTab === "visual" && liveMode === "iframe") {
+      scheduleIframeHandshakeCheck();
+    }
+  }
   renderPlan(document.getElementById("tab-plan"), state, ctx);
   renderDiff(document.getElementById("tab-diff"), state, ctx);
-  renderDiagram();
   renderTray(state, ctx);
+  restoreDraftInputs(draft);
 }
 
 function flashEl(el) {
@@ -212,9 +402,6 @@ async function jumpToAnnotation(ann) {
   } else if (ann.surface === "walkthrough") {
     setActiveTab("walkthrough");
     flashEl(document.querySelector(`[data-change-id="${CSS.escape(ann.target)}"]`));
-  } else if (ann.surface === "diagram") {
-    setActiveTab("diagram");
-    flashEl(document.querySelector(`[data-diagram-line="${CSS.escape(ann.anchor)}"]`));
   } else if (ann.surface === "dom") {
     setActiveTab("visual");
     if (ann.dom) {
@@ -231,6 +418,100 @@ async function jumpToAnnotation(ann) {
       flashEl(document.querySelector(`[data-pin-id="${CSS.escape(ann.id)}"]`));
     }
   }
+}
+
+function buildAnswerPayload(qid) {
+  const prev = state?.answers?.[qid];
+  const q = state?.questions?.find((item) => item.id === qid);
+  const draft = draftQuestionValues.get(qid);
+
+  const noteEl = document.querySelector(`[data-question-note="${CSS.escape(qid)}"]`);
+  const textEl = document.querySelector(`[data-question-text="${CSS.escape(qid)}"]`);
+  const choiceEls = [...document.querySelectorAll(`[data-question-id="${CSS.escape(qid)}"]`)];
+
+  let selected = prev?.selected ?? (q?.defaultSelected ? [...q.defaultSelected] : []);
+  if (choiceEls.length > 0) {
+    if (q?.kind === "multi") {
+      selected = choiceEls.filter((el) => el.checked).map((el) => el.value);
+    } else {
+      const checked = choiceEls.find((el) => el.checked);
+      selected = checked ? [checked.value] : [];
+    }
+  }
+
+  const note = noteEl ? noteEl.value : draft?.note ?? prev?.note ?? "";
+  const text = textEl ? textEl.value : draft?.text ?? prev?.text;
+
+  return {
+    questionId: qid,
+    selected,
+    ...(text !== undefined ? { text } : {}),
+    note,
+  };
+}
+
+function saveAnswerNow(qid) {
+  if (!state || isReadOnly()) return Promise.resolve();
+  const timer = pendingAnswerTimers.get(qid);
+  if (timer) {
+    clearTimeout(timer);
+    pendingAnswerTimers.delete(qid);
+  }
+  dirtyQuestionIds.delete(qid);
+  seededDefaultIds.delete(qid);
+  const version = questionDraftVersions.get(qid) ?? 0;
+  const payload = buildAnswerPayload(qid);
+
+  const req = api(`${sessionApiBase()}/answers`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  })
+    .then((res) => {
+      if ((questionDraftVersions.get(qid) ?? 0) === version) {
+        draftQuestionValues.delete(qid);
+      }
+      return res;
+    })
+    .finally(() => {
+      inflightAnswerSaves.delete(req);
+    });
+  inflightAnswerSaves.add(req);
+  return req;
+}
+
+function scheduleAnswerSave(qid) {
+  if (isReadOnly()) return;
+  dirtyQuestionIds.add(qid);
+  const existing = pendingAnswerTimers.get(qid);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    pendingAnswerTimers.delete(qid);
+    void saveAnswerNow(qid);
+  }, 400);
+  pendingAnswerTimers.set(qid, timer);
+}
+
+async function flushPendingAnswers() {
+  if (!state || isReadOnly()) return;
+  const ids = new Set([
+    ...pendingAnswerTimers.keys(),
+    ...dirtyQuestionIds,
+    ...seededDefaultIds,
+  ]);
+  for (const qid of ids) {
+    void saveAnswerNow(qid);
+  }
+  if (inflightAnswerSaves.size > 0) {
+    await Promise.all([...inflightAnswerSaves]);
+  }
+}
+
+function setClosedUi() {
+  const dot = document.getElementById("sse-dot");
+  const label = document.getElementById("sse-label");
+  dot.className = "dot off";
+  label.textContent = "Closed";
+  document.getElementById("phase-pill").textContent = "Closed";
 }
 
 function connectSse() {
@@ -264,7 +545,14 @@ function connectSse() {
       if (viewingRound !== null && evt.type === "snapshot") return;
       state = evt.session;
       viewingRound = null;
+      if (evt.type === "reset") {
+        clearPendingAnswerState();
+        const notesEl = document.getElementById("summary-notes");
+        if (notesEl) notesEl.value = "";
+      }
       if (state.visual?.liveMode) liveMode = state.visual.liveMode;
+      syncDefaultDiffScope();
+      seedSettledDefaults();
       if (evt.type === "session_updated" || evt.type === "round_updated") {
         const notesEl = document.getElementById("summary-notes");
         if (notesEl && !state.notes) notesEl.value = "";
@@ -276,7 +564,7 @@ function connectSse() {
         if (state.summary?.source === "agent") {
           setActiveTab("walkthrough");
         } else if (state.visual?.appUrl || state.visual?.beforeUrl || state.visual?.afterUrl) {
-          setActiveTab("walkthrough");
+          setActiveTab("visual");
         } else if (state.planPath) {
           setActiveTab("plan");
         } else {
@@ -306,8 +594,11 @@ function connectSse() {
       renderAll();
     } else if (evt.type === "answer_updated") {
       state.answers[evt.answer.questionId] = evt.answer;
+      seededDefaultIds.delete(evt.answer.questionId);
+      const draft = captureDraftInputs();
       renderPlan(document.getElementById("tab-plan"), state, renderContext());
       renderTray(state, renderContext());
+      restoreDraftInputs(draft);
     } else if (evt.type === "submitted") {
       state.lastDecision = evt.decision;
       state.phase = evt.phase ?? state.phase;
@@ -319,9 +610,7 @@ function connectSse() {
         renderHeaderSelectors();
       }
     } else if (evt.type === "closed") {
-      dot.className = "dot off";
-      label.textContent = "Closed";
-      document.getElementById("phase-pill").textContent = "Closed";
+      setClosedUi();
       es.close();
     }
   };
@@ -329,14 +618,27 @@ function connectSse() {
 
 // Listen for ready handshake from embedded live-app inspector iframe.
 window.addEventListener("message", (event) => {
-  if (event.data?.type === "baton:ready") {
-    if (iframeTimer) clearTimeout(iframeTimer);
-    iframeTimedOut = false;
+  if (event.data?.type !== "baton:ready") return;
+  const proxyUrl = state?.visual?.proxyUrl;
+  const iframe = document.getElementById("live-app-iframe");
+  if (event.source && iframe?.contentWindow && event.source !== iframe.contentWindow) return;
+  if (proxyUrl) {
+    try {
+      const expectedOrigin = new URL(proxyUrl).origin;
+      if (event.origin && event.origin !== expectedOrigin) return;
+    } catch {}
+    iframeReadyByUrl.add(proxyUrl);
   }
+  if (iframeTimer) {
+    clearTimeout(iframeTimer);
+    iframeTimer = null;
+  }
+  iframeTimedOut = false;
+  updateHandshakeNotice();
 });
 
 async function saveActiveComposer() {
-  if (!activeComposer) return;
+  if (!activeComposer || isReadOnly()) return;
   const text = document.getElementById("composer-text")?.value?.trim();
   if (!text) return;
   await api(`${sessionApiBase()}/annotations`, {
@@ -357,19 +659,24 @@ document.addEventListener("click", async (event) => {
   const filterBtn = event.target.closest("[data-tray-filter]");
   if (filterBtn) {
     trayFilter = filterBtn.dataset.trayFilter;
+    annCursor = -1;
     renderTray(state, renderContext());
     return;
   }
 
   const diffScopeBtn = event.target.closest("[data-diff-scope]");
   if (diffScopeBtn) {
+    diffScopeUserChosen = true;
     diffScope = diffScopeBtn.dataset.diffScope;
+    fileCursor = -1;
     renderDiff(document.getElementById("tab-diff"), state, renderContext());
     return;
   }
 
   if (event.target.closest("[data-show-round-diff]")) {
+    diffScopeUserChosen = true;
     diffScope = "delta";
+    fileCursor = -1;
     setActiveTab("diff");
     renderDiff(document.getElementById("tab-diff"), state, renderContext());
     return;
@@ -392,8 +699,8 @@ document.addEventListener("click", async (event) => {
   const liveModeBtn = event.target.closest("[data-live-mode]");
   if (liveModeBtn) {
     liveMode = liveModeBtn.dataset.liveMode;
-    if (liveMode === "iframe") scheduleIframeHandshakeCheck();
     renderVisualSurface();
+    if (liveMode === "iframe") scheduleIframeHandshakeCheck();
     return;
   }
 
@@ -406,8 +713,12 @@ document.addEventListener("click", async (event) => {
 
   if (event.target.closest("[data-reload-iframe]")) {
     const iframe = document.getElementById("live-app-iframe");
-    if (iframe) iframe.src = iframe.src;
-    scheduleIframeHandshakeCheck();
+    const mountedUrl = iframe?.dataset?.mountedProxyUrl || state?.visual?.proxyUrl;
+    if (iframe && mountedUrl) {
+      iframeReadyByUrl.delete(mountedUrl);
+      iframe.src = mountedUrl;
+      scheduleIframeHandshakeCheck();
+    }
     return;
   }
 
@@ -419,6 +730,68 @@ document.addEventListener("click", async (event) => {
     setTimeout(() => { copyBtn.textContent = old; }, 1200);
     return;
   }
+
+  const pinEl = event.target.closest("[data-pin-id]");
+  if (pinEl) {
+    flashEl(document.querySelector(`[data-tray-ann="${CSS.escape(pinEl.dataset.pinId)}"]`));
+    return;
+  }
+
+  const jumpBtn = event.target.closest("[data-jump-ann]");
+  if (jumpBtn) {
+    const ann = state?.annotations.find((a) => a.id === jumpBtn.dataset.jumpAnn);
+    await jumpToAnnotation(ann);
+    return;
+  }
+
+  if (event.target.id === "return-live-round") {
+    viewingRound = null;
+    state = await api(sessionApiBase());
+    syncDefaultDiffScope();
+    seedSettledDefaults();
+    renderAll();
+    return;
+  }
+
+  if (event.target.id === "toggle-output") {
+    showOutput = !showOutput;
+    renderTray(state, renderContext());
+    return;
+  }
+
+  const modeBtn = event.target.closest("[data-out-mode]");
+  if (modeBtn) {
+    outputMode = modeBtn.dataset.outMode;
+    renderTray(state, renderContext());
+    return;
+  }
+
+  if (event.target.id === "close-session-btn") {
+    await api(`${sessionApiBase()}/close`, { method: "POST" });
+    const listRes = await api("/api/sessions").catch(() => ({ sessions: [] }));
+    const remaining = (listRes.sessions ?? []).filter((s) => s.sessionId !== currentSessionId);
+    if (remaining.length > 0) {
+      currentSessionId = remaining[0].sessionId;
+      resetUiStateForSessionSwitch();
+      history.replaceState(null, "", `/s/${encodeURIComponent(currentSessionId)}`);
+      connectSse();
+    } else {
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+      setClosedUi();
+    }
+    return;
+  }
+
+  if (event.target.id === "close-server-btn") {
+    if (!window.confirm("Stop the baton daemon and close ALL active sessions?")) return;
+    await api("/api/shutdown", { method: "POST" });
+    return;
+  }
+
+  if (isReadOnly()) return;
 
   const pinStage = event.target.closest("[data-pin-stage]");
   if (pinStage && !event.target.closest(".pin-marker")) {
@@ -435,12 +808,6 @@ document.addEventListener("click", async (event) => {
     };
     renderVisualSurface();
     document.getElementById("composer-text")?.focus();
-    return;
-  }
-
-  const pinEl = event.target.closest("[data-pin-id]");
-  if (pinEl) {
-    flashEl(document.querySelector(`[data-tray-ann="${CSS.escape(pinEl.dataset.pinId)}"]`));
     return;
   }
 
@@ -477,22 +844,9 @@ document.addEventListener("click", async (event) => {
       target: diffRow.dataset.diffTarget,
       anchor: diffRow.dataset.diffAnchor,
       side: diffRow.dataset.diffSide,
-      source: "ide-adapter",
-    };
-    renderDiff(document.getElementById("tab-diff"), state, renderContext());
-    document.getElementById("composer-text")?.focus();
-    return;
-  }
-
-  const diagRow = event.target.closest("[data-diagram-line]");
-  if (diagRow && state?.diagram) {
-    activeComposer = {
-      surface: "diagram",
-      target: state.diagram.path,
-      anchor: diagRow.dataset.diagramLine,
       source: "webview",
     };
-    renderDiagram();
+    renderDiff(document.getElementById("tab-diff"), state, renderContext());
     document.getElementById("composer-text")?.focus();
     return;
   }
@@ -517,13 +871,6 @@ document.addEventListener("click", async (event) => {
     return;
   }
 
-  const jumpBtn = event.target.closest("[data-jump-ann]");
-  if (jumpBtn) {
-    const ann = state?.annotations.find((a) => a.id === jumpBtn.dataset.jumpAnn);
-    await jumpToAnnotation(ann);
-    return;
-  }
-
   const delBtn = event.target.closest("[data-del-id]");
   if (delBtn) {
     await api(`${sessionApiBase()}/annotations/${encodeURIComponent(delBtn.dataset.delId)}`, {
@@ -534,44 +881,24 @@ document.addEventListener("click", async (event) => {
 
   const decisionBtn = event.target.closest("[data-decision]");
   if (decisionBtn) {
+    const decision = decisionBtn.dataset.decision;
+    if (decision !== "dismissed") {
+      await flushPendingAnswers();
+    }
     const notes = document.getElementById("summary-notes").value;
     await api(`${sessionApiBase()}/submit`, {
       method: "POST",
-      body: JSON.stringify({ decision: decisionBtn.dataset.decision, notes }),
+      body: JSON.stringify({ decision, notes }),
     });
     showOutput = true;
     renderTray(state, renderContext());
     return;
   }
 
-  if (event.target.id === "return-live-round") {
-    viewingRound = null;
-    state = await api(sessionApiBase());
-    renderAll();
-    return;
-  }
-
-  if (event.target.id === "toggle-output") {
-    showOutput = !showOutput;
-    renderTray(state, renderContext());
-    return;
-  }
-
-  const modeBtn = event.target.closest("[data-out-mode]");
-  if (modeBtn) {
-    outputMode = modeBtn.dataset.outMode;
-    renderTray(state, renderContext());
-    return;
-  }
-
   if (event.target.id === "reset-btn") {
+    clearPendingAnswerState();
     await api(`${sessionApiBase()}/reset`, { method: "POST" });
     document.getElementById("summary-notes").value = "";
-    return;
-  }
-
-  if (event.target.id === "close-server-btn") {
-    await api("/api/shutdown", { method: "POST" });
   }
 });
 
@@ -584,13 +911,35 @@ document.addEventListener("input", (event) => {
     if (head && head.textContent.includes("Overlay")) {
       head.textContent = `Before / After Overlay (${sliderPct}% after)`;
     }
+    return;
+  }
+
+  if (isReadOnly()) return;
+
+  const textInput = event.target.closest("[data-question-text]");
+  if (textInput) {
+    const qid = textInput.dataset.questionText;
+    questionDraftVersions.set(qid, (questionDraftVersions.get(qid) ?? 0) + 1);
+    const prevDraft = draftQuestionValues.get(qid) ?? {};
+    draftQuestionValues.set(qid, { ...prevDraft, text: textInput.value });
+    scheduleAnswerSave(qid);
+    return;
+  }
+
+  const noteInput = event.target.closest("[data-question-note]");
+  if (noteInput) {
+    const qid = noteInput.dataset.questionNote;
+    questionDraftVersions.set(qid, (questionDraftVersions.get(qid) ?? 0) + 1);
+    const prevDraft = draftQuestionValues.get(qid) ?? {};
+    draftQuestionValues.set(qid, { ...prevDraft, note: noteInput.value });
+    scheduleAnswerSave(qid);
   }
 });
 
 document.addEventListener("change", async (event) => {
   if (event.target.id === "session-switcher") {
     currentSessionId = event.target.value;
-    viewingRound = null;
+    resetUiStateForSessionSwitch();
     history.replaceState(null, "", `/s/${encodeURIComponent(currentSessionId)}`);
     connectSse();
     return;
@@ -600,55 +949,31 @@ document.addEventListener("change", async (event) => {
     const r = Number.parseInt(event.target.value, 10);
     const latest = state?.rounds[state.rounds.length - 1]?.roundNumber;
     viewingRound = r === latest ? null : r;
+    clearPendingAnswerState();
     state = await api(viewingRound ? `${sessionApiBase()}?round=${viewingRound}` : sessionApiBase());
+    syncDefaultDiffScope();
+    seedSettledDefaults();
     renderAll();
     return;
   }
 
+  if (isReadOnly()) return;
+
   const input = event.target.closest("[data-question-id]");
   if (input) {
-    const qid = input.dataset.questionId;
-    const kind = input.dataset.questionKind;
-    const note = document.querySelector(`[data-question-note="${CSS.escape(qid)}"]`)?.value ?? "";
-    let selected = [];
-    if (kind === "multi") {
-      selected = [...document.querySelectorAll(`[data-question-id="${CSS.escape(qid)}"]:checked`)].map(
-        (el) => el.value,
-      );
-    } else {
-      selected = [input.value];
-    }
-    await api(`${sessionApiBase()}/answers`, {
-      method: "POST",
-      body: JSON.stringify({ questionId: qid, selected, note }),
-    });
+    await saveAnswerNow(input.dataset.questionId);
     return;
   }
 
   const textInput = event.target.closest("[data-question-text]");
   if (textInput) {
-    const qid = textInput.dataset.questionText;
-    const note = document.querySelector(`[data-question-note="${CSS.escape(qid)}"]`)?.value ?? "";
-    await api(`${sessionApiBase()}/answers`, {
-      method: "POST",
-      body: JSON.stringify({ questionId: qid, selected: [], text: textInput.value, note }),
-    });
+    await saveAnswerNow(textInput.dataset.questionText);
     return;
   }
 
   const noteInput = event.target.closest("[data-question-note]");
   if (noteInput) {
-    const qid = noteInput.dataset.questionNote;
-    const prev = state.answers[qid];
-    await api(`${sessionApiBase()}/answers`, {
-      method: "POST",
-      body: JSON.stringify({
-        questionId: qid,
-        selected: prev?.selected ?? [],
-        text: prev?.text,
-        note: noteInput.value,
-      }),
-    });
+    await saveAnswerNow(noteInput.dataset.questionNote);
   }
 });
 
@@ -666,21 +991,25 @@ document.addEventListener("keydown", async (event) => {
   const tag = event.target.tagName?.toLowerCase();
   if (tag === "input" || tag === "textarea" || tag === "select") return;
 
-  if ((event.key === "j" || event.key === "k") && state?.annotations?.length) {
+  if (event.key === "j" || event.key === "k") {
+    const visibleAnns = filterAnnotations(state?.annotations, trayFilter);
+    if (!visibleAnns.length) return;
     annCursor =
       event.key === "j"
-        ? (annCursor + 1) % state.annotations.length
-        : (annCursor - 1 + state.annotations.length) % state.annotations.length;
-    const ann = state.annotations[annCursor];
+        ? (annCursor + 1) % visibleAnns.length
+        : (annCursor - 1 + visibleAnns.length) % visibleAnns.length;
+    const ann = visibleAnns[annCursor];
     flashEl(document.querySelector(`[data-tray-ann="${CSS.escape(ann.id)}"]`));
     await jumpToAnnotation(ann);
-  } else if ((event.key === "n" || event.key === "p") && state?.diffFiles?.length) {
+  } else if (event.key === "n" || event.key === "p") {
+    const visibleFiles = getVisibleDiffFiles(state, diffScope);
+    if (!visibleFiles.length) return;
     setActiveTab("diff");
     fileCursor =
       event.key === "n"
-        ? (fileCursor + 1) % state.diffFiles.length
-        : (fileCursor - 1 + state.diffFiles.length) % state.diffFiles.length;
-    flashEl(document.querySelector(`[data-diff-file="${CSS.escape(state.diffFiles[fileCursor].path)}"]`));
+        ? (fileCursor + 1) % visibleFiles.length
+        : (fileCursor - 1 + visibleFiles.length) % visibleFiles.length;
+    flashEl(document.querySelector(`[data-diff-file="${CSS.escape(visibleFiles[fileCursor].path)}"]`));
   }
 });
 

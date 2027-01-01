@@ -445,7 +445,9 @@ body {
   cursor: pointer;
 }
 .pin-marker.draft { background: var(--warn); }
-.pin-marker.accepted { background: var(--ok); }
+.pin-marker.accepted, .pin-marker.addressed { background: var(--ok); }
+.pin-marker.reopened, .pin-marker.disputed { background: var(--warn); }
+.pin-marker.deferred { background: var(--muted); }
 .slider-wrap { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 
 .live-iframe {
@@ -591,7 +593,8 @@ button {
   color: var(--text);
   cursor: pointer;
 }
-button:hover { border-color: var(--accent); }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
 button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
 button.approve { background: var(--ok); color: #fff; border-color: var(--ok); }
 button.ghost { font-size: 11px; padding: 2px 7px; color: var(--muted); }
@@ -619,4 +622,3 @@ button.danger-ghost { font-size: 11px; padding: 2px 7px; color: var(--danger); b
 .decision-banner.dismissed { background: var(--code-bg); color: var(--muted); border: 1px solid var(--border); }
 
 .empty { font-size: 13px; color: var(--muted); }
-.diagram-pre { font-family: var(--mono); font-size: 12px; padding: 12px; background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; overflow: auto; }

@@ -30,7 +30,6 @@ Options:
   --plan <path>            Optional Markdown plan with :::question / -multi / -text blocks
   --summary <path>         Optional walkthrough summary (.json or .md)
   --resolutions <path>     Optional agent verdicts JSON for previous-round annotations
-  --diagram <path>         Optional Mermaid (.mmd) diagram source to inspect
   --base <ref>             Git base ref to compare against (auto-detected if omitted)
   --before <path>          Before screenshot/SVG asset path
   --after <path>           After screenshot/SVG asset path
@@ -138,7 +137,6 @@ export async function runCli(argv: string[]): Promise<number> {
         plan: { type: "string" },
         summary: { type: "string" },
         resolutions: { type: "string" },
-        diagram: { type: "string" },
         base: { type: "string" },
         before: { type: "string" },
         after: { type: "string" },
@@ -252,12 +250,11 @@ export async function runCli(argv: string[]): Promise<number> {
       console.error(`Failed to shut down baton server: HTTP ${res.status}`);
       return 2;
     }
-    console.error(`baton server closed: http://localhost:${requestedPort}`);
+    console.error(`baton server closed: http://127.0.0.1:${requestedPort}`);
     return 0;
   }
 
   const planPath = typeof v.plan === "string" ? v.plan : undefined;
-  const diagramPath = typeof v.diagram === "string" ? v.diagram : undefined;
   const summaryPath = typeof v.summary === "string" ? v.summary : undefined;
   const resolutionsPath = typeof v.resolutions === "string" ? v.resolutions : undefined;
   const beforePath = typeof v.before === "string" ? v.before : undefined;
@@ -268,7 +265,6 @@ export async function runCli(argv: string[]): Promise<number> {
 
   for (const [label, filePath] of [
     ["--plan", planPath],
-    ["--diagram", diagramPath],
     ["--summary", summaryPath],
     ["--resolutions", resolutionsPath],
     ["--before", beforePath],
@@ -313,7 +309,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       const fallbackPort = await pickFreePort();
       console.error(
-        `Default port ${activePort} is busy; starting baton on http://localhost:${fallbackPort} instead.`,
+        `Default port ${activePort} is busy; starting baton on http://127.0.0.1:${fallbackPort} instead.`,
       );
       activePort = fallbackPort;
     }
@@ -348,30 +344,31 @@ export async function runCli(argv: string[]): Promise<number> {
 
   const baseUrl = `http://127.0.0.1:${activePort}`;
   const sessionApiUrl = `${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`;
-  const displayUrl = `http://localhost:${activePort}/s/${encodeURIComponent(sessionId)}`;
+  const displayUrl = `http://127.0.0.1:${activePort}/s/${encodeURIComponent(sessionId)}`;
   const headers = {
     "content-type": "application/json",
     "x-baton-token": token,
   };
 
+  const roundPayload: Record<string, unknown> = {
+    repoRoot,
+    clearDraft: Boolean(v.reset),
+    startNewRound: Boolean(v["new-round"]),
+  };
+  if (planPath !== undefined) roundPayload.planPath = planPath;
+  if (baseRef !== undefined) roundPayload.baseRef = baseRef;
+  if (beforePath !== undefined) roundPayload.beforePath = beforePath;
+  if (afterPath !== undefined) roundPayload.afterPath = afterPath;
+  if (appUrl !== undefined) roundPayload.appUrl = appUrl;
+  if (v["insecure-localhost"]) roundPayload.insecureLocalhost = true;
+  if (liveModeRaw !== undefined) roundPayload.liveMode = liveModeRaw;
+  if (summaryPayload !== undefined) roundPayload.summary = summaryPayload;
+  if (resolutionsPayload !== undefined) roundPayload.resolutions = resolutionsPayload;
+
   const updateRes = await fetch(`${sessionApiUrl}/rounds`, {
     method: "POST",
     headers,
-    body: JSON.stringify({
-      repoRoot,
-      planPath: planPath ?? null,
-      diagramPath: diagramPath ?? null,
-      baseRef: baseRef ?? null,
-      beforePath: beforePath ?? null,
-      afterPath: afterPath ?? null,
-      appUrl: appUrl ?? null,
-      insecureLocalhost: Boolean(v["insecure-localhost"]),
-      liveMode: liveModeRaw,
-      summary: summaryPayload ?? null,
-      resolutions: resolutionsPayload,
-      clearDraft: Boolean(v.reset),
-      startNewRound: Boolean(v["new-round"]),
-    }),
+    body: JSON.stringify(roundPayload),
   });
 
   if (!updateRes.ok) {

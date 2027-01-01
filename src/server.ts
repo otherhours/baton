@@ -4,10 +4,17 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { computeRoundFileDeltas, hashPatch, loadDiff, type LoadedDiff } from "./git.ts";
-import { parsePlan } from "./parsePlan.ts";
+import {
+  computeRoundFileDeltaPreviews,
+  computeRoundFileDeltas,
+  hashPatch,
+  loadDiff,
+  type LoadedDiff,
+} from "./git.ts";
+import { parsePlan, parseUnifiedDiff } from "./parsePlan.ts";
 import {
   formatAgentPrompt,
+  isOpenStatus,
   VALID_ANNOTATION_STATUSES,
   VALID_DECISIONS,
   VALID_SURFACES,
@@ -15,7 +22,6 @@ import {
   type AnnotationResolution,
   type AnnotationStatus,
   type DecisionKind,
-  type DiagramArtifact,
   type ReviewAnnotation,
   type ReviewAnswer,
   type ReviewDecision,
@@ -80,7 +86,6 @@ export interface ServerOptions {
   dataDir?: string;
   repoRoot?: string;
   planPath?: string | null;
-  diagramPath?: string | null;
   baseRef?: string;
   beforePath?: string;
   afterPath?: string;
@@ -221,6 +226,15 @@ export async function startReviewServer(
     const origins = proxyManager.getAllowedOrigins();
     origins.add(`http://127.0.0.1:${activePort}`);
     origins.add(`http://localhost:${activePort}`);
+    for (const ctx of sessions.values()) {
+      if (ctx.appUrl && isSafeHttpUrl(ctx.appUrl)) {
+        try {
+          origins.add(new URL(ctx.appUrl).origin);
+        } catch {
+          // ignore malformed appUrl
+        }
+      }
+    }
     return origins;
   }
 
@@ -259,12 +273,13 @@ export async function startReviewServer(
       sessionId: safeId,
       repoRoot,
       planPath: null,
-      diagramPath: null,
       baseRef: "auto",
       currentRound: 1,
       draft: { sessionId: safeId, annotations: [], answers: {}, notes: "" },
       annotations: [],
       resolutions: {},
+      phase: "reviewing",
+      lastDecision: null,
       updatedAt: new Date().toISOString(),
     };
     if (repoRootHint) {
@@ -275,12 +290,18 @@ export async function startReviewServer(
       record,
       explicitBaseRef: record.explicitBaseRef,
       requestedBaseRef: record.baseRef || "auto",
+      beforeAssetName: record.beforeAssetName,
+      afterAssetName: record.afterAssetName,
+      beforeHash: record.beforeHash,
+      afterHash: record.afterHash,
+      beforeLabel: record.beforeLabel,
+      afterLabel: record.afterLabel,
       appUrl: record.appUrl,
-      insecureLocalhost: false,
-      liveMode: "iframe",
-      summaryOverride: null,
-      phase: "reviewing",
-      lastDecision: null,
+      insecureLocalhost: Boolean(record.insecureLocalhost),
+      liveMode: record.liveMode ?? "iframe",
+      summaryOverride: record.summaryOverride ?? null,
+      phase: record.phase ?? "reviewing",
+      lastDecision: record.lastDecision ?? null,
       sseClients: new Set(),
       waiters: new Set(),
       currentDelta: null,
@@ -303,8 +324,8 @@ export async function startReviewServer(
   function buildSessionList(): SessionListItem[] {
     const out: SessionListItem[] = [];
     for (const ctx of sessions.values()) {
-      const openAnnotationCount = ctx.record.annotations.filter(
-        (a) => a.status !== "accepted" && a.status !== "addressed" && a.status !== "deferred",
+      const openAnnotationCount = ctx.record.annotations.filter((a) =>
+        isOpenStatus(a.status),
       ).length;
       out.push({
         sessionId: ctx.record.sessionId,
@@ -314,7 +335,7 @@ export async function startReviewServer(
         phase: ctx.phase,
         openAnnotationCount,
         updatedAt: ctx.record.updatedAt,
-        url: `http://localhost:${activePort}/s/${encodeURIComponent(ctx.record.sessionId)}`,
+        url: `http://127.0.0.1:${activePort}/s/${encodeURIComponent(ctx.record.sessionId)}`,
       });
     }
     out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -337,34 +358,26 @@ export async function startReviewServer(
     }
   }
 
-  function loadPlanContent(ctx: SessionContext): { markdown: string; error?: string } {
-    if (!ctx.record.planPath) return { markdown: "" };
+  function loadPlanContent(ctx: SessionContext, overridePlanPath?: string | null): { markdown: string; error?: string } {
+    const planPath = overridePlanPath === undefined ? ctx.record.planPath : overridePlanPath;
+    if (!planPath) return { markdown: "" };
     try {
-      const fullPath = confinePath(ctx.record.repoRoot, ctx.record.planPath);
+      const fullPath = confinePath(ctx.record.repoRoot, planPath);
       if (!existsSync(fullPath)) {
         return {
-          markdown: `# Missing plan\n\nCould not find \`${ctx.record.planPath}\` in \`${ctx.record.repoRoot}\`.`,
+          markdown: `# Missing plan\n\nCould not find \`${planPath}\` in \`${ctx.record.repoRoot}\`.`,
         };
       }
       return { markdown: readFileSync(fullPath, "utf8") };
     } catch {
-      const fullPath = resolve(ctx.record.repoRoot, ctx.record.planPath);
+      const fullPath = resolve(ctx.record.repoRoot, planPath);
       if (!existsSync(fullPath)) {
         return {
-          markdown: `# Missing plan\n\nCould not find \`${ctx.record.planPath}\`.`,
+          markdown: `# Missing plan\n\nCould not find \`${planPath}\`.`,
         };
       }
       return { markdown: readFileSync(fullPath, "utf8") };
     }
-  }
-
-  function loadDiagramArtifact(ctx: SessionContext): DiagramArtifact | null {
-    if (!ctx.record.diagramPath) return null;
-    const fullPath = resolve(ctx.record.repoRoot, ctx.record.diagramPath);
-    if (!existsSync(fullPath)) {
-      return { path: ctx.record.diagramPath, content: `// Diagram file not found: ${ctx.record.diagramPath}` };
-    }
-    return { path: ctx.record.diagramPath, content: readFileSync(fullPath, "utf8") };
   }
 
   function buildVisualArtifact(ctx: SessionContext): VisualArtifact | null {
@@ -427,11 +440,13 @@ export async function startReviewServer(
 
   async function ensureVisualProxy(ctx: SessionContext): Promise<void> {
     if (!ctx.appUrl) {
+      await proxyManager.closeSessionProxies(ctx.record.sessionId);
       ctx.proxyUrl = undefined;
       ctx.proxyError = undefined;
       return;
     }
     if (!isLoopbackHttpUrl(ctx.appUrl)) {
+      await proxyManager.closeSessionProxies(ctx.record.sessionId);
       ctx.proxyUrl = undefined;
       ctx.proxyError = "Live-app DOM proxy only runs for loopback URLs (localhost / 127.0.0.1 / [::1]).";
       return;
@@ -489,6 +504,7 @@ export async function startReviewServer(
       };
       ctx.record.resolutions[item.annotationId] = resObj;
       target.status = mapVerdictToStatus(item.verdict);
+      target.statusUpdatedInRound = ctx.record.currentRound;
       target.updatedAt = now;
       applied.push(resObj);
       broadcast(ctx, { type: "resolution_updated", resolution: resObj, annotation: target });
@@ -504,7 +520,6 @@ export async function startReviewServer(
     body: {
       repoRoot?: string;
       planPath?: string | null;
-      diagramPath?: string | null;
       baseRef?: string | null;
       beforePath?: string | null;
       afterPath?: string | null;
@@ -516,8 +531,10 @@ export async function startReviewServer(
       clearDraft?: boolean;
       startNewRound?: boolean;
     },
-  ): { startedNewRound: boolean; resolutionWarnings: string[] } {
+  ): { startedNewRound: boolean; resolutionWarnings: string[]; proxyResetNeeded: boolean } {
     const resolutionWarnings: string[] = [];
+    const prevAppUrl = ctx.appUrl;
+    const prevInsecure = ctx.insecureLocalhost;
     const hasExistingRound = store.loadRound(ctx.record.sessionId, ctx.record.currentRound) !== null;
     const shouldAdvanceRound = Boolean(
       body.startNewRound ||
@@ -529,9 +546,6 @@ export async function startReviewServer(
     }
     if (body.planPath !== undefined) {
       ctx.record.planPath = body.planPath?.trim() || null;
-    }
-    if (body.diagramPath !== undefined) {
-      ctx.record.diagramPath = body.diagramPath?.trim() || null;
     }
     if (body.baseRef !== undefined) {
       ctx.explicitBaseRef = body.baseRef?.trim() || undefined;
@@ -553,6 +567,9 @@ export async function startReviewServer(
         ctx.beforeHash = undefined;
         ctx.beforeLabel = undefined;
       }
+      ctx.record.beforeAssetName = ctx.beforeAssetName;
+      ctx.record.beforeHash = ctx.beforeHash;
+      ctx.record.beforeLabel = ctx.beforeLabel;
     }
     if (body.afterPath !== undefined) {
       if (body.afterPath?.trim()) {
@@ -568,6 +585,9 @@ export async function startReviewServer(
         ctx.afterHash = undefined;
         ctx.afterLabel = undefined;
       }
+      ctx.record.afterAssetName = ctx.afterAssetName;
+      ctx.record.afterHash = ctx.afterHash;
+      ctx.record.afterLabel = ctx.afterLabel;
     }
     if (body.appUrl !== undefined) {
       ctx.appUrl = isSafeHttpUrl(body.appUrl ?? undefined) ? body.appUrl!.trim() : undefined;
@@ -575,15 +595,19 @@ export async function startReviewServer(
     }
     if (body.insecureLocalhost !== undefined) {
       ctx.insecureLocalhost = Boolean(body.insecureLocalhost);
+      ctx.record.insecureLocalhost = ctx.insecureLocalhost;
     }
     if (body.liveMode === "iframe" || body.liveMode === "tab" || body.liveMode === "snippet") {
       ctx.liveMode = body.liveMode;
+      ctx.record.liveMode = ctx.liveMode;
     }
     if (body.summary !== undefined) {
       ctx.summaryOverride = body.summary;
+      ctx.record.summaryOverride = body.summary;
     }
 
     if (body.clearDraft) {
+      store.deleteRounds(ctx.record.sessionId);
       ctx.record.annotations = [];
       ctx.record.resolutions = {};
       ctx.record.draft = {
@@ -595,6 +619,7 @@ export async function startReviewServer(
       ctx.record.currentRound = 1;
       ctx.currentDelta = null;
       ctx.lastDecision = null;
+      ctx.record.lastDecision = null;
     } else if (shouldAdvanceRound) {
       ctx.record.currentRound += 1;
       ctx.record.draft.notes = "";
@@ -610,67 +635,72 @@ export async function startReviewServer(
     }
 
     ctx.phase = "reviewing";
+    ctx.record.phase = ctx.phase;
     lastActiveSessionId = ctx.record.sessionId;
     store.saveSession(ctx.record);
     touchIdleTimer(ctx);
-    return { startedNewRound: shouldAdvanceRound, resolutionWarnings };
+    return {
+      startedNewRound: shouldAdvanceRound,
+      resolutionWarnings,
+      proxyResetNeeded: prevAppUrl !== ctx.appUrl || prevInsecure !== ctx.insecureLocalhost,
+    };
   }
 
-  async function buildSnapshot(
+  function computeDeltaFromPrevious(
     ctx: SessionContext,
-    roundOverride?: number,
-  ): Promise<ReviewSessionSnapshot> {
+    diff: LoadedDiff,
+  ): RoundDelta | null {
+    const prevRoundNum = ctx.record.currentRound - 1;
+    if (prevRoundNum < 1) return null;
+    const prevRound = store.loadRound(ctx.record.sessionId, prevRoundNum);
+    if (!prevRound) return null;
+    const prevPatch = store.loadRoundPatch(ctx.record.sessionId, prevRoundNum);
+    const filesChangedSinceLastRound = computeRoundFileDeltas(prevPatch, diff.files);
+    const roundResolutions = Object.values(ctx.record.resolutions).filter(
+      (r) => r.resolvedInRound === ctx.record.currentRound,
+    );
+    const carriedOver = ctx.record.annotations.filter(
+      (a) => a.roundCreated < ctx.record.currentRound && isOpenStatus(a.status),
+    );
+    return {
+      fromRound: prevRoundNum,
+      filesChangedSinceLastRound,
+      resolvedCount: roundResolutions.filter((r) => r.verdict === "fixed").length,
+      disputedCount: roundResolutions.filter((r) => r.verdict === "disputed").length,
+      reopenedCount: ctx.record.annotations.filter(
+        (a) =>
+          a.status === "reopened" &&
+          (a.statusUpdatedInRound === undefined || a.statusUpdatedInRound === ctx.record.currentRound),
+      ).length,
+      newAnnotationCount: ctx.record.annotations.filter(
+        (a) => a.roundCreated === ctx.record.currentRound,
+      ).length,
+      carriedOverAnnotationIds: carriedOver.map((a) => a.id),
+      previousPatchTruncated: prevRound.patchTruncated,
+    };
+  }
+
+  async function persistCurrentRound(
+    ctx: SessionContext,
+    extra?: { submittedAt?: string; decision?: DecisionKind; notes?: string },
+  ): Promise<void> {
     const planLoaded = loadPlanContent(ctx);
     const parsedPlan = parsePlan(planLoaded.markdown);
     resolveQuestionImages(ctx, parsedPlan.questions);
-    const diagram = loadDiagramArtifact(ctx);
     const diff = await loadDiff(ctx.record.repoRoot, ctx.explicitBaseRef);
     ctx.lastDiff = diff;
     const visual = buildVisualArtifact(ctx);
-
     const summary =
       ctx.summaryOverride ??
       deriveSummaryFromDiff(diff.files, diff.resolvedBaseRef, parsedPlan.questions, visual);
+    const deltaFromPrevious = computeDeltaFromPrevious(ctx, diff);
+    ctx.currentDelta = deltaFromPrevious;
 
-    // Compute delta against the immediately preceding round if it exists.
-    let deltaFromPrevious: RoundDelta | null = null;
-    const prevRoundNum = ctx.record.currentRound - 1;
-    if (prevRoundNum >= 1) {
-      const prevRound = store.loadRound(ctx.record.sessionId, prevRoundNum);
-      if (prevRound) {
-        const prevPatch = store.loadRoundPatch(ctx.record.sessionId, prevRoundNum);
-        const filesChangedSinceLastRound = computeRoundFileDeltas(prevPatch, diff.files);
-        const roundResolutions = Object.values(ctx.record.resolutions).filter(
-          (r) => r.resolvedInRound === ctx.record.currentRound,
-        );
-        const carriedOver = ctx.record.annotations.filter(
-          (a) =>
-            a.roundCreated < ctx.record.currentRound &&
-            a.status !== "accepted" &&
-            a.status !== "deferred",
-        );
-        deltaFromPrevious = {
-          fromRound: prevRoundNum,
-          filesChangedSinceLastRound,
-          resolvedCount: roundResolutions.filter((r) => r.verdict === "fixed").length,
-          disputedCount: roundResolutions.filter((r) => r.verdict === "disputed").length,
-          reopenedCount: ctx.record.annotations.filter((a) => a.status === "reopened").length,
-          newAnnotationCount: ctx.record.annotations.filter(
-            (a) => a.roundCreated === ctx.record.currentRound,
-          ).length,
-          carriedOverAnnotationIds: carriedOver.map((a) => a.id),
-          previousPatchTruncated: prevRound.patchTruncated,
-        };
-        ctx.currentDelta = deltaFromPrevious;
-      }
-    }
-
-    // Persist current round metadata + patch snapshot so subsequent rounds can diff against it.
     const existingRound = store.loadRound(ctx.record.sessionId, ctx.record.currentRound);
     const roundRecord: ReviewRound = {
       roundNumber: ctx.record.currentRound,
       startedAt: existingRound?.startedAt ?? new Date().toISOString(),
-      submittedAt: existingRound?.submittedAt,
+      submittedAt: extra?.submittedAt ?? existingRound?.submittedAt,
       baseRef: ctx.requestedBaseRef,
       resolvedBaseRef: diff.resolvedBaseRef,
       summary,
@@ -678,19 +708,33 @@ export async function startReviewServer(
       planHash: planLoaded.markdown ? hashText(planLoaded.markdown) : undefined,
       diffPatchHash: diff.patchHash,
       visual,
-      diagram,
-      decision: existingRound?.decision,
-      notes: existingRound?.notes,
+      decision: extra?.decision ?? existingRound?.decision,
+      notes: extra?.notes ?? existingRound?.notes,
       resolutions: Object.values(ctx.record.resolutions).filter(
         (r) => r.resolvedInRound === ctx.record.currentRound,
       ),
       deltaFromPrevious: deltaFromPrevious ?? undefined,
     };
     store.saveRound(ctx.record.sessionId, roundRecord, diff.rawPatch);
+  }
 
+  async function buildSnapshot(
+    ctx: SessionContext,
+    roundOverride?: number,
+  ): Promise<ReviewSessionSnapshot> {
     if (roundOverride && roundOverride !== ctx.record.currentRound) {
       const historical = store.loadRound(ctx.record.sessionId, roundOverride);
       if (historical) {
+        const histPlanLoaded = loadPlanContent(ctx, historical.planPath);
+        const histParsedPlan = parsePlan(histPlanLoaded.markdown);
+        resolveQuestionImages(ctx, histParsedPlan.questions);
+        const histPatch = store.loadRoundPatch(ctx.record.sessionId, historical.roundNumber);
+        const histResolutions: Record<string, AnnotationResolution> = {};
+        for (const [id, res] of Object.entries(ctx.record.resolutions)) {
+          if (res.resolvedInRound <= historical.roundNumber) {
+            histResolutions[id] = res;
+          }
+        }
         return {
           schemaVersion: 2,
           sessionId: ctx.record.sessionId,
@@ -700,25 +744,40 @@ export async function startReviewServer(
           summary: historical.summary,
           deltaFromPrevious: historical.deltaFromPrevious ?? null,
           planPath: historical.planPath,
-          planMarkdown: planLoaded.markdown,
-          parseWarnings: parsedPlan.warnings,
-          questions: parsedPlan.questions,
-          diagram: historical.diagram,
+          planMarkdown: histPlanLoaded.markdown,
+          planSegments: histParsedPlan.segments,
+          parseWarnings: histParsedPlan.warnings,
+          questions: histParsedPlan.questions,
           baseRef: historical.baseRef,
           resolvedBaseRef: historical.resolvedBaseRef,
-          diffFiles: diff.files,
+          diffFiles: parseUnifiedDiff(histPatch),
           visual: historical.visual,
           annotations: ctx.record.annotations.filter((a) => a.roundCreated <= historical.roundNumber),
-          resolutions: ctx.record.resolutions,
+          resolutions: histResolutions,
           answers: ctx.record.draft.answers,
           notes: historical.notes ?? "",
           phase: ctx.phase,
           lastDecision: ctx.lastDecision,
           activeSessions: buildSessionList(),
+          isHistorical: true,
           updatedAt: ctx.record.updatedAt,
         };
       }
     }
+
+    const planLoaded = loadPlanContent(ctx);
+    const parsedPlan = parsePlan(planLoaded.markdown);
+    resolveQuestionImages(ctx, parsedPlan.questions);
+    const diff = await loadDiff(ctx.record.repoRoot, ctx.explicitBaseRef);
+    ctx.lastDiff = diff;
+    const visual = buildVisualArtifact(ctx);
+
+    const summary =
+      ctx.summaryOverride ??
+      deriveSummaryFromDiff(diff.files, diff.resolvedBaseRef, parsedPlan.questions, visual);
+
+    const deltaFromPrevious = computeDeltaFromPrevious(ctx, diff);
+    ctx.currentDelta = deltaFromPrevious;
 
     return {
       schemaVersion: 2,
@@ -730,9 +789,9 @@ export async function startReviewServer(
       deltaFromPrevious,
       planPath: ctx.record.planPath,
       planMarkdown: planLoaded.markdown,
+      planSegments: parsedPlan.segments,
       parseWarnings: parsedPlan.warnings,
       questions: parsedPlan.questions,
-      diagram,
       baseRef: ctx.requestedBaseRef,
       resolvedBaseRef: diff.resolvedBaseRef,
       diffFallbackReason: diff.diffFallbackReason,
@@ -746,6 +805,7 @@ export async function startReviewServer(
       phase: ctx.phase,
       lastDecision: ctx.lastDecision,
       activeSessions: buildSessionList(),
+      isHistorical: false,
       updatedAt: ctx.record.updatedAt,
     };
   }
@@ -947,9 +1007,16 @@ export async function startReviewServer(
         sendJson(res, 404, { error: "Round not found" }, corsOrigin);
         return;
       }
+      const patch = store.loadRoundPatch(ctx.record.sessionId, roundNum);
+      const prevPatch = roundNum > 1 ? store.loadRoundPatch(ctx.record.sessionId, roundNum - 1) : "";
+      const deltaPreviews =
+        roundNum > 1 && store.loadRound(ctx.record.sessionId, roundNum - 1)
+          ? computeRoundFileDeltaPreviews(prevPatch, parseUnifiedDiff(patch))
+          : [];
       sendJson(res, 200, {
         round,
-        patch: store.loadRoundPatch(ctx.record.sessionId, roundNum),
+        patch,
+        deltaPreviews,
       }, corsOrigin);
       return;
     }
@@ -988,7 +1055,6 @@ export async function startReviewServer(
       const body = await readJsonBody<{
         repoRoot?: string;
         planPath?: string | null;
-        diagramPath?: string | null;
         baseRef?: string | null;
         beforePath?: string | null;
         afterPath?: string | null;
@@ -1008,8 +1074,12 @@ export async function startReviewServer(
         body.resolutions = normalizeResolutions(body.resolutions);
       }
 
-      const { startedNewRound, resolutionWarnings } = applySessionOptions(ctx, body);
+      const { startedNewRound, resolutionWarnings, proxyResetNeeded } = applySessionOptions(ctx, body);
+      if (proxyResetNeeded) {
+        await proxyManager.closeSessionProxies(ctx.record.sessionId);
+      }
       await ensureVisualProxy(ctx);
+      await persistCurrentRound(ctx);
       const snap = await buildSnapshot(ctx);
       broadcast(ctx, { type: startedNewRound ? "round_updated" : "session_updated", session: snap });
       broadcastSessionsChanged();
@@ -1040,7 +1110,7 @@ export async function startReviewServer(
         sendJson(
           res,
           400,
-          { error: "Required: surface (diff|plan|diagram|dom|walkthrough), target, anchor, comment" },
+          { error: "Required: surface (diff|plan|dom|walkthrough), target, anchor, comment" },
           corsOrigin,
         );
         return;
@@ -1087,6 +1157,7 @@ export async function startReviewServer(
       }
       if (body.status && VALID_ANNOTATION_STATUSES.has(body.status)) {
         ann.status = body.status;
+        ann.statusUpdatedInRound = ctx.record.currentRound;
       }
       ann.updatedAt = new Date().toISOString();
       ctx.record.draft.annotations = ctx.record.annotations;
@@ -1177,14 +1248,16 @@ export async function startReviewServer(
       ctx.record.draft.notes = notes ?? "";
 
       const acceptedAnnotationIds = ctx.record.annotations
-        .filter((a) => a.status === "accepted")
+        .filter(
+          (a) =>
+            a.status === "accepted" &&
+            (a.statusUpdatedInRound === undefined || a.statusUpdatedInRound === ctx.record.currentRound),
+        )
         .map((a) => a.id);
       const reopenedAnnotationIds = ctx.record.annotations
         .filter((a) => a.status === "reopened")
         .map((a) => a.id);
-      const openAnnotations = ctx.record.annotations.filter(
-        (a) => a.status === "open" || a.status === "reopened",
-      );
+      const openAnnotations = ctx.record.annotations.filter((a) => isOpenStatus(a.status));
 
       const decision: ReviewDecision = {
         schemaVersion: 2,
@@ -1213,16 +1286,16 @@ export async function startReviewServer(
         submittedAt: new Date().toISOString(),
       };
 
-      const round = store.loadRound(ctx.record.sessionId, ctx.record.currentRound);
-      if (round) {
-        round.submittedAt = decision.submittedAt;
-        round.decision = decision.decision;
-        round.notes = decision.notes;
-        store.saveRound(ctx.record.sessionId, round);
-      }
+      await persistCurrentRound(ctx, {
+        submittedAt: decision.submittedAt,
+        decision: decision.decision,
+        notes: decision.notes,
+      });
 
       ctx.lastDecision = decision;
       ctx.phase = nextPhaseFor(decision);
+      ctx.record.lastDecision = decision;
+      ctx.record.phase = ctx.phase;
       store.saveSession(ctx.record);
       broadcast(ctx, { type: "submitted", decision, phase: ctx.phase });
       broadcastSessionsChanged();
@@ -1242,6 +1315,7 @@ export async function startReviewServer(
     }
 
     if (method === "POST" && rest === "/reset") {
+      store.deleteRounds(ctx.record.sessionId);
       ctx.record.annotations = [];
       ctx.record.resolutions = {};
       ctx.record.draft = {
@@ -1250,9 +1324,14 @@ export async function startReviewServer(
         answers: {},
         notes: "",
       };
+      ctx.record.currentRound = 1;
+      ctx.record.lastDecision = null;
+      ctx.record.phase = "reviewing";
+      ctx.currentDelta = null;
       ctx.lastDecision = null;
       ctx.phase = "reviewing";
       store.saveSession(ctx.record);
+      await persistCurrentRound(ctx);
       const session = await buildSnapshot(ctx);
       broadcast(ctx, { type: "reset", session });
       broadcastSessionsChanged();
@@ -1269,23 +1348,22 @@ export async function startReviewServer(
     sendJson(res, 404, { error: "Not found" }, corsOrigin);
   }
 
-  // Initialize initial session context (never forcing examples/plan-bulk-actions.md!).
+  // Initialize initial session context without clobbering persisted phase/rounds on restart.
+  const hasExistingStored = store.hasSession(lastActiveSessionId);
   const initialCtx = getOrCreateContext(lastActiveSessionId, options.repoRoot);
-  if (
-    options.repoRoot ||
+  const hasExplicitSessionFlags =
     options.planPath !== undefined ||
-    options.diagramPath !== undefined ||
-    options.baseRef ||
-    options.beforePath ||
-    options.afterPath ||
-    options.appUrl ||
-    options.summaryPath ||
-    options.resolutionsPath
-  ) {
+    options.baseRef !== undefined ||
+    options.beforePath !== undefined ||
+    options.afterPath !== undefined ||
+    options.appUrl !== undefined ||
+    options.summaryPath !== undefined ||
+    options.resolutionsPath !== undefined;
+
+  if (hasExplicitSessionFlags || (!hasExistingStored && options.repoRoot)) {
     applySessionOptions(initialCtx, {
       repoRoot: options.repoRoot,
       planPath: options.planPath,
-      diagramPath: options.diagramPath,
       baseRef: options.baseRef,
       beforePath: options.beforePath,
       afterPath: options.afterPath,
@@ -1304,9 +1382,21 @@ export async function startReviewServer(
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${activePort}`);
     const method = req.method ?? "GET";
-    const corsOrigin = matchingCorsOrigin(req);
 
     try {
+      const preRoute = parseSessionRoute(url.pathname);
+      if (preRoute) {
+        try {
+          const preSafeId = sanitizeSessionId(preRoute.sessionId);
+          if (!sessions.has(preSafeId) && store.hasSession(preSafeId)) {
+            getOrCreateContext(preSafeId);
+          }
+        } catch {
+          // handled below with 400
+        }
+      }
+      const corsOrigin = matchingCorsOrigin(req);
+
       if (method === "OPTIONS") {
         if (!corsOrigin) {
           res.writeHead(403);
@@ -1386,6 +1476,13 @@ export async function startReviewServer(
           sendJson(res, 400, { error: err instanceof Error ? err.message : "Invalid session id" }, corsOrigin);
           return;
         }
+        const isCreateOrUpdate =
+          method === "POST" &&
+          (sessionRoute.rest === "" || sessionRoute.rest === "/" || sessionRoute.rest === "/rounds");
+        if (!isCreateOrUpdate && !sessions.has(safeId) && !store.hasSession(safeId)) {
+          sendJson(res, 404, { error: `Session not found: ${safeId}` }, corsOrigin);
+          return;
+        }
         const ctx = getOrCreateContext(safeId);
         await handleSessionApi(ctx, method, sessionRoute.rest, req, res, url, corsOrigin);
         return;
@@ -1431,7 +1528,7 @@ export async function startReviewServer(
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Internal server error";
       const status = msg.startsWith("Invalid session id") || msg.startsWith("Path escapes") ? 400 : 500;
-      sendJson(res, status, { error: msg }, corsOrigin);
+      sendJson(res, status, { error: msg }, matchingCorsOrigin(req));
     }
   });
 
@@ -1446,6 +1543,12 @@ export async function startReviewServer(
   const addr = server.address() as AddressInfo;
   activePort = addr.port;
   await ensureVisualProxy(initialCtx);
+  if (
+    hasExplicitSessionFlags ||
+    !store.loadRound(initialCtx.record.sessionId, initialCtx.record.currentRound)
+  ) {
+    await persistCurrentRound(initialCtx);
+  }
 
   writeRuntimeFile(dataDir, {
     app: "baton",
@@ -1455,7 +1558,7 @@ export async function startReviewServer(
     startedAt: new Date().toISOString(),
   });
 
-  const liveUrl = `http://localhost:${activePort}`;
+  const liveUrl = `http://127.0.0.1:${activePort}`;
 
   const cleanExit = () => {
     removeRuntimeFileIfOwned(dataDir, activePort, process.pid);
@@ -1505,8 +1608,7 @@ if (isDirectEntry(import.meta.url)) {
     port,
     dataDir: readFlag("--data-dir"),
     repoRoot: readFlag("--repo"),
-    planPath: readFlag("--plan") ?? null,
-    diagramPath: readFlag("--diagram") ?? null,
+    planPath: readFlag("--plan"),
     baseRef: readFlag("--base"),
     beforePath: readFlag("--before"),
     afterPath: readFlag("--after"),

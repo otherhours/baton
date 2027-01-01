@@ -106,6 +106,8 @@
         z-index: 2;
       }
       .pin.accepted { background: #15803d; }
+      .pin.addressed { background: #0f766e; }
+      .pin.deferred { background: #6b7280; }
       .pin.reopened, .pin.disputed { background: #d97706; }
       .pill {
         position: fixed;
@@ -168,6 +170,16 @@
         color: #111827;
         background: #f9fafb;
       }
+      .pop-error {
+        margin-top: 6px;
+        padding: 5px 7px;
+        border-radius: 6px;
+        border: 1px solid #fecaca;
+        background: #fef2f2;
+        color: #b91c1c;
+        font-size: 11.5px;
+        line-height: 1.35;
+      }
       .pop-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
       .pop-actions button {
         font: inherit;
@@ -189,6 +201,7 @@
     <div class="popover" id="popover">
       <div class="pop-meta" id="pop-meta"></div>
       <textarea id="pop-text" placeholder="Describe what should change on this element..."></textarea>
+      <div class="pop-error" id="pop-error" hidden></div>
       <div class="pop-actions">
         <button type="button" id="pop-cancel">Cancel</button>
         <button type="button" class="save" id="pop-save">Save Pin</button>
@@ -199,6 +212,7 @@
       <button type="button" id="btn-inspect" title="Toggle inspect mode (Alt+Shift+C)">Inspect</button>
       <button type="button" id="btn-pins">Pins (0)</button>
       <span id="off-route" class="warn" hidden></span>
+      <span id="sse-warn" class="warn" hidden title="Live connection to baton lost; pins may be stale">SSE off</span>
       <span id="sw-warn" class="warn" hidden title="Service worker active; use Snippet Fallback if HTML looks stale">SW</span>
       <a href="${reviewUrl}" target="_blank" rel="noreferrer">Review ↗</a>
     </div>
@@ -210,10 +224,12 @@
   const popoverEl = shadow.getElementById("popover");
   const popMetaEl = shadow.getElementById("pop-meta");
   const popTextEl = shadow.getElementById("pop-text");
+  const popErrorEl = shadow.getElementById("pop-error");
   const pinsLayer = shadow.getElementById("pins-layer");
   const btnInspect = shadow.getElementById("btn-inspect");
   const btnPins = shadow.getElementById("btn-pins");
   const offRouteEl = shadow.getElementById("off-route");
+  const sseWarnEl = shadow.getElementById("sse-warn");
   const swWarnEl = shadow.getElementById("sw-warn");
 
   if (navigator.serviceWorker?.controller) {
@@ -239,16 +255,33 @@
     }
   }
 
+  function routePathname(route) {
+    if (!route) return "";
+    return String(route).split(/[?#]/, 1)[0] || "/";
+  }
+
+  const TAILWIND_UTILITY_RE =
+    /^(?:block|inline|inline-block|inline-flex|inline-grid|flex|grid|table|hidden|contents|flow-root|static|fixed|absolute|relative|sticky|visible|invisible|collapse|truncate|uppercase|lowercase|capitalize|underline|italic|antialiased|grow|shrink|wrap|nowrap|container|prose|sr-only|border|rounded|shadow|ring|outline|transition|transform|filter|blur|backdrop|(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|w|h|min-w|max-w|min-h|max-h|size|gap|gap-x|gap-y|space-x|space-y|inset|top|right|bottom|left|z|order|col|row|flex|grid-cols|grid-rows|items|justify|content|self|place|text|font|leading|tracking|bg|from|via|to|border|divide|rounded|shadow|ring|outline|opacity|overflow|cursor|pointer-events|select|resize|whitespace|break|align|object|aspect|duration|delay|ease|animate|fill|stroke|basis)-)/;
+
   function getStableClasses(el) {
     return [...(el.classList || [])]
-      .filter((c) => c.length > 1 && c.length < 36 && !/[[\]:/!]/.test(c) && !/^[a-z0-9]{8,}$/.test(c))
+      .filter(
+        (c) =>
+          c.length > 1 &&
+          c.length < 36 &&
+          !/[[\]:/!]/.test(c) &&
+          !/^[a-z0-9]{8,}$/.test(c) &&
+          !TAILWIND_UTILITY_RE.test(c),
+      )
       .slice(0, 2);
   }
 
   function buildShortPath(el) {
+    if (el === document.body) return "body";
     const segments = [];
     let curr = el;
-    while (curr && curr.nodeType === 1 && curr !== document.body && segments.length < 6) {
+    let anchoredAtBody = false;
+    while (curr && curr.nodeType === 1 && curr !== document.body && segments.length < 12) {
       const tag = curr.tagName.toLowerCase();
       if (curr.id && !AUTO_ID_RE.test(curr.id) && isUniqueSelector(`#${cssEscape(curr.id)}`)) {
         segments.unshift(`#${cssEscape(curr.id)}`);
@@ -269,7 +302,14 @@
       segments.unshift(seg);
       const joined = segments.join(" > ");
       if (isUniqueSelector(joined)) return joined;
-      curr = curr.parentElement;
+      if (parent === document.body) {
+        anchoredAtBody = true;
+        break;
+      }
+      curr = parent;
+    }
+    if (anchoredAtBody || (curr === document.body && segments[0] !== "body")) {
+      segments.unshift("body");
     }
     return segments.join(" > ") || el.tagName.toLowerCase();
   }
@@ -447,10 +487,13 @@
     }
 
     const route = currentRoute();
+    const pathname = routePathname(route);
     let offRouteCount = 0;
 
     domAnns.forEach((ann, idx) => {
-      if (ann.dom.route !== route) {
+      const exactRoute = ann.dom.route === route;
+      const samePathname = !exactRoute && routePathname(ann.dom.route) === pathname;
+      if (!exactRoute && !samePathname) {
         offRouteCount += 1;
         return;
       }
@@ -464,11 +507,21 @@
         offRouteCount += 1;
         return;
       }
+      if (
+        rect.bottom < 0 ||
+        rect.top > window.innerHeight ||
+        rect.right < 0 ||
+        rect.left > window.innerWidth
+      ) {
+        return;
+      }
       const pin = document.createElement("button");
       pin.type = "button";
       pin.className = `pin ${ann.status || "open"}`;
       pin.textContent = String(idx + 1);
-      pin.title = `${ann.anchor}: ${ann.comment}`;
+      pin.title = samePathname
+        ? `${ann.anchor}: ${ann.comment} (matched pathname; query changed)`
+        : `${ann.anchor}: ${ann.comment}`;
       pin.style.left = `${Math.max(12, Math.min(window.innerWidth - 12, rect.right - 4))}px`;
       pin.style.top = `${Math.max(12, Math.min(window.innerHeight - 12, rect.top + 4))}px`;
       pin.addEventListener("click", (e) => {
@@ -522,6 +575,8 @@
     labelParts.push(anchor.selector);
     popMetaEl.textContent = labelParts.join(" · ");
     popTextEl.value = "";
+    popErrorEl.hidden = true;
+    popErrorEl.textContent = "";
 
     const rect = el.getBoundingClientRect();
     const top = rect.bottom + 8 + 150 > window.innerHeight ? Math.max(12, rect.top - 160) : rect.bottom + 8;
@@ -535,6 +590,8 @@
   function closePopover() {
     popoverOpen = false;
     selectedEl = null;
+    popErrorEl.hidden = true;
+    popErrorEl.textContent = "";
     popoverEl.style.display = "none";
     if (!inspectMode) highlightEl.style.display = "none";
   }
@@ -543,10 +600,16 @@
     return target === host || host.contains(target);
   }
 
+  function isFromInspectorEvent(e) {
+    if (isOwnNode(e.target)) return true;
+    const path = e.composedPath ? e.composedPath() : [];
+    return path.includes(host);
+  }
+
   document.addEventListener(
     "pointermove",
     (e) => {
-      if (!inspectMode || popoverOpen || isOwnNode(e.target)) return;
+      if (!inspectMode || popoverOpen || isFromInspectorEvent(e)) return;
       const el = e.target;
       if (!(el instanceof Element)) return;
       hoveredEl = el;
@@ -562,12 +625,23 @@
     true,
   );
 
-  document.addEventListener(
+  for (const evtName of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+    window.addEventListener(
+      evtName,
+      (e) => {
+        if (!inspectMode || popoverOpen || isFromInspectorEvent(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+      },
+      true,
+    );
+  }
+
+  window.addEventListener(
     "click",
     (e) => {
-      if (!inspectMode || popoverOpen || isOwnNode(e.target)) return;
-      const path = e.composedPath ? e.composedPath() : [];
-      if (path.includes(host)) return;
+      if (!inspectMode || popoverOpen || isFromInspectorEvent(e)) return;
       const el = e.target instanceof Element ? e.target : hoveredEl;
       if (!el) return;
       e.preventDefault();
@@ -581,7 +655,7 @@
   document.addEventListener("keydown", (e) => {
     const tag = e.target?.tagName?.toLowerCase();
     const editing = tag === "input" || tag === "textarea" || e.target?.isContentEditable;
-    if (e.altKey && e.shiftKey && (e.key === "C" || e.key === "c") && !editing) {
+    if (e.altKey && e.shiftKey && e.code === "KeyC" && !editing) {
       e.preventDefault();
       setInspectMode(!inspectMode);
       return;
@@ -603,34 +677,77 @@
     renderPins();
   });
 
-  shadow.getElementById("pop-cancel").addEventListener("click", () => closePopover());
-
-  shadow.getElementById("pop-save").addEventListener("click", async () => {
+  async function savePopover() {
     const comment = popTextEl.value.trim();
     if (!comment || !selectedEl) return;
+    popErrorEl.hidden = true;
+    popErrorEl.textContent = "";
     const dom = captureDomAnchor(selectedEl);
     const anchorLabel = dom.componentHint
       ? `${dom.componentHint} (${dom.tagName})`
       : `${dom.tagName} ${dom.selector}`.slice(0, 120);
-    const res = await fetch(`${apiBase}/annotations`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-baton-token": token,
-      },
-      body: JSON.stringify({
-        surface: "dom",
-        target: dom.route,
-        anchor: anchorLabel,
-        dom,
-        comment,
-        source: "inspector",
-      }),
-    });
-    if (res.ok) {
+    try {
+      const res = await fetch(`${apiBase}/annotations`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-baton-token": token,
+        },
+        body: JSON.stringify({
+          surface: "dom",
+          target: dom.route,
+          anchor: anchorLabel,
+          dom,
+          comment,
+          source: "inspector",
+        }),
+      });
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const text = await res.text();
+          if (text) {
+            detail = text.slice(0, 160);
+            try {
+              const parsed = JSON.parse(text);
+              if (parsed && parsed.error) detail = String(parsed.error);
+            } catch {
+              // keep raw text snippet
+            }
+          }
+        } catch {
+          // keep HTTP status
+        }
+        popErrorEl.textContent = `Could not save pin: ${detail}`;
+        popErrorEl.hidden = false;
+        return;
+      }
       closePopover();
       setInspectMode(false);
+    } catch (err) {
+      popErrorEl.textContent = `Could not save pin: ${err instanceof Error ? err.message : "Network error"}`;
+      popErrorEl.hidden = false;
     }
+  }
+
+  popoverEl.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closePopover();
+    } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      void savePopover();
+    }
+  });
+  popoverEl.addEventListener("keyup", (e) => {
+    e.stopPropagation();
+  });
+
+  shadow.getElementById("pop-cancel").addEventListener("click", () => closePopover());
+
+  shadow.getElementById("pop-save").addEventListener("click", () => {
+    void savePopover();
   });
 
   // Track SPA route changes and scroll/resize to keep pins attached.
@@ -662,6 +779,12 @@
 
   function connectSse() {
     const es = new EventSource(`${apiBase}/events`);
+    es.onopen = () => {
+      sseWarnEl.hidden = true;
+    };
+    es.onerror = () => {
+      sseWarnEl.hidden = false;
+    };
     es.onmessage = (msg) => {
       try {
         const evt = JSON.parse(msg.data);
@@ -682,6 +805,13 @@
           const idx = annotations.findIndex((a) => a.id === evt.annotation.id);
           if (idx !== -1) annotations[idx] = evt.annotation;
           scheduleRenderPins();
+        } else if (evt.type === "resolution_updated") {
+          if (evt.annotation) {
+            const idx = annotations.findIndex((a) => a.id === evt.annotation.id);
+            if (idx !== -1) annotations[idx] = evt.annotation;
+            else annotations.push(evt.annotation);
+            scheduleRenderPins();
+          }
         } else if (evt.type === "annotation_removed") {
           annotations = annotations.filter((a) => a.id !== evt.id);
           scheduleRenderPins();

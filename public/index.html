@@ -20,6 +20,7 @@
     <div class="header-actions">
       <button type="button" id="toggle-output">Agent Output</button>
       <button type="button" id="reset-btn">Reset</button>
+      <button type="button" id="close-session-btn">Close Session</button>
       <button type="button" id="close-server-btn">Close Server</button>
     </div>
   </header>
@@ -31,16 +32,30 @@
         <button type="button" class="tab" data-tab="visual">Visual &amp; Live App</button>
         <button type="button" class="tab" data-tab="plan">Plan &amp; Questions</button>
         <button type="button" class="tab" data-tab="diff">Diff Preview</button>
-        <button type="button" class="tab" data-tab="diagram" id="diagram-tab-btn" hidden>Diagram</button>
       </nav>
 
       <div id="history-banner" class="history-banner" hidden></div>
 
       <div id="tab-walkthrough" class="surface-body"></div>
-      <div id="tab-visual" class="surface-body" hidden></div>
+      <div id="tab-visual" class="surface-body" hidden>
+        <div id="visual-controls"></div>
+        <div id="live-iframe-shell" hidden>
+          <div id="live-handshake-notice" class="diff-notice" hidden>
+            The app has not sent the inspector handshake yet (some apps block framing or use a service worker).
+            <button type="button" class="ghost" data-open-companion="1">Open in Companion Tab</button>
+          </div>
+          <div class="visual-frame" style="margin-bottom:16px">
+            <div class="visual-frame-head">
+              <span id="live-iframe-label">Live App Proxy — click Inspect in bottom-right pill (Alt+Shift+C)</span>
+              <button type="button" class="ghost" data-reload-iframe="1">Reload</button>
+            </div>
+            <iframe id="live-app-iframe" class="live-iframe" title="Live app preview"></iframe>
+          </div>
+        </div>
+        <div id="visual-static"></div>
+      </div>
       <div id="tab-plan" class="surface-body" hidden></div>
       <div id="tab-diff" class="surface-body" hidden></div>
-      <div id="tab-diagram" class="surface-body" hidden></div>
     </section>
 
     <aside class="panel tray">

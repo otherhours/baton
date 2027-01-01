@@ -1,7 +1,21 @@
 import { esc } from "../markdown.js";
 
+export function getVisibleDiffFiles(state, diffScope) {
+  if (!state) return [];
+  const hasDelta = Boolean(state.deltaFromPrevious);
+  if (!hasDelta || diffScope !== "delta") return state.diffFiles ?? [];
+  const deltaMap = new Map(
+    (state.deltaFromPrevious?.filesChangedSinceLastRound ?? []).map((d) => [d.path, d]),
+  );
+  return (state.diffFiles ?? []).filter((f) => {
+    const d = deltaMap.get(f.path);
+    return d && d.status !== "unchanged";
+  });
+}
+
 export function renderDiff(root, state, ctx) {
   if (!state) return;
+  const readOnly = Boolean(ctx.isReadOnly);
   const refLabel = state.resolvedBaseRef ?? state.baseRef ?? "auto";
   const hasDelta = Boolean(state.deltaFromPrevious);
   const deltaMap = new Map(
@@ -11,18 +25,12 @@ export function renderDiff(root, state, ctx) {
   const filterBar = hasDelta
     ? `
       <div class="btn-row">
-        <button type="button" class="chip ${ctx.diffScope === "all" ? "active" : ""}" data-diff-scope="all">Full vs ${esc(refLabel)}</button>
         <button type="button" class="chip ${ctx.diffScope === "delta" ? "active" : ""}" data-diff-scope="delta">Changed since Round ${state.deltaFromPrevious.fromRound}</button>
+        <button type="button" class="chip ${ctx.diffScope === "all" ? "active" : ""}" data-diff-scope="all">Full vs ${esc(refLabel)}</button>
       </div>`
     : "";
 
-  const visibleFiles =
-    hasDelta && ctx.diffScope === "delta"
-      ? state.diffFiles.filter((f) => {
-          const d = deltaMap.get(f.path);
-          return d && d.status !== "unchanged";
-        })
-      : state.diffFiles;
+  const visibleFiles = getVisibleDiffFiles(state, ctx.diffScope);
 
   const metaHtml = `
     <div class="diff-meta">
@@ -63,12 +71,13 @@ export function renderDiff(root, state, ctx) {
 
       const rows = file.lines
         .map((line) => {
-          const isCommentable = line.kind !== "hunk";
+          const isCommentable = !readOnly && line.kind !== "hunk";
           const anchor = line.kind === "del" ? `line ${line.oldLine}` : `line ${line.newLine}`;
           const side = line.kind === "del" ? "old" : "new";
           const key = `${file.path}::${anchor}::${side}`;
           const lineAnns = diffAnnsByKey.get(key) ?? [];
           const rowActive =
+            !readOnly &&
             ctx.activeComposer &&
             ctx.activeComposer.surface === "diff" &&
             ctx.activeComposer.target === file.path &&

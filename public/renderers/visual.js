@@ -1,13 +1,28 @@
 import { esc } from "../markdown.js";
 
 export function renderVisual(root, state, ctx) {
-  if (!state) return;
+  if (!state || !root) return;
+  const controlsEl = root.querySelector("#visual-controls");
+  const shellEl = root.querySelector("#live-iframe-shell");
+  const staticEl = root.querySelector("#visual-static");
+  const iframeEl = shellEl?.querySelector("#live-app-iframe");
+  const noticeEl = shellEl?.querySelector("#live-handshake-notice");
+  const labelEl = shellEl?.querySelector("#live-iframe-label");
+  if (!controlsEl || !shellEl || !staticEl) return;
+
   const v = state.visual;
   if (!v) {
-    root.innerHTML = `<p class="empty">No screenshot or live app attached. Run with <code>--before a.png --after b.png</code> or <code>--url http://localhost:3000</code>.</p>`;
+    controlsEl.innerHTML = "";
+    shellEl.hidden = true;
+    if (iframeEl && iframeEl.dataset.mountedProxyUrl) {
+      iframeEl.removeAttribute("src");
+      delete iframeEl.dataset.mountedProxyUrl;
+    }
+    staticEl.innerHTML = `<p class="empty">No screenshot or live app attached. Run with <code>--before a.png --after b.png</code> or <code>--url http://localhost:3000</code>.</p>`;
     return;
   }
 
+  const readOnly = Boolean(ctx.isReadOnly);
   const domPins = state.annotations.filter(
     (ann) => ann.surface === "dom" && typeof ann.xPct === "number" && typeof ann.yPct === "number",
   );
@@ -18,13 +33,15 @@ export function renderVisual(root, state, ctx) {
     )
     .join("");
   const draftPinHtml =
+    !readOnly &&
     ctx.activeComposer &&
     ctx.activeComposer.surface === "dom" &&
     typeof ctx.activeComposer.xPct === "number"
       ? `<span class="pin-marker draft" style="left:${ctx.activeComposer.xPct}%;top:${ctx.activeComposer.yPct}%">+</span>`
       : "";
 
-  const sections = [];
+  let controlsHtml = "";
+  let showIframe = false;
 
   if (v.appUrl) {
     const mode = ctx.liveMode;
@@ -42,18 +59,7 @@ export function renderVisual(root, state, ctx) {
     if (v.proxyError && mode !== "snippet") {
       liveBody = `<div class="diff-notice">${esc(v.proxyError)} Use <strong>Snippet Fallback</strong> or open <a href="${esc(v.appUrl)}" target="_blank" rel="noreferrer">${esc(v.appUrl)}</a> directly.</div>`;
     } else if (mode === "iframe" && v.proxyUrl) {
-      const handshakeNotice = ctx.iframeTimedOut
-        ? `<div class="diff-notice">The app has not sent the inspector handshake yet (some apps block framing or use a service worker). <button type="button" class="ghost" data-open-companion="1">Open in Companion Tab</button></div>`
-        : "";
-      liveBody = `
-        ${handshakeNotice}
-        <div class="visual-frame" style="margin-bottom:16px">
-          <div class="visual-frame-head">
-            <span>Live App Proxy (${esc(v.proxyUrl)}) — click Inspect in bottom-right pill (Alt+Shift+C)</span>
-            <button type="button" class="ghost" data-reload-iframe="1">Reload</button>
-          </div>
-          <iframe id="live-app-iframe" class="live-iframe" src="${esc(v.proxyUrl)}" title="Live app preview"></iframe>
-        </div>`;
+      showIframe = true;
     } else if (mode === "tab" && v.proxyUrl) {
       liveBody = `
         <div class="surface-note">
@@ -76,11 +82,34 @@ export function renderVisual(root, state, ctx) {
         </div>`;
     }
 
-    sections.push(modeButtons + liveBody);
+    controlsHtml = modeButtons + liveBody;
+  }
+
+  controlsEl.innerHTML = controlsHtml;
+
+  // Keep the iframe mounted permanently so SSE updates, tab switches, and pin saves never reload it.
+  if (iframeEl) {
+    if (v.appUrl && v.proxyUrl && !v.proxyError) {
+      if (labelEl) {
+        labelEl.textContent = `Live App Proxy (${v.proxyUrl}) — click Inspect in bottom-right pill (Alt+Shift+C)`;
+      }
+      if (iframeEl.dataset.mountedProxyUrl !== v.proxyUrl) {
+        iframeEl.src = v.proxyUrl;
+        iframeEl.dataset.mountedProxyUrl = v.proxyUrl;
+      }
+    } else if (iframeEl.dataset.mountedProxyUrl) {
+      iframeEl.removeAttribute("src");
+      delete iframeEl.dataset.mountedProxyUrl;
+    }
+  }
+  shellEl.hidden = !showIframe;
+  if (noticeEl) {
+    noticeEl.hidden = !(showIframe && ctx.iframeTimedOut);
   }
 
   const primaryImgUrl = v.afterUrl ?? v.beforeUrl;
   const canCompare = Boolean(v.beforeUrl && v.afterUrl);
+  let staticHtml = "";
 
   if (canCompare || primaryImgUrl) {
     const toolbarHtml = canCompare
@@ -125,7 +154,7 @@ export function renderVisual(root, state, ctx) {
             </div>
           </div>
           <div class="visual-frame">
-            <div class="visual-frame-head">After (click to pin feedback)</div>
+            <div class="visual-frame-head">After${readOnly ? "" : " (click to pin feedback)"}</div>
             <div class="pin-stage" data-pin-stage="1" data-pin-target="${esc(v.label)}">
               <img src="${esc(v.afterUrl)}" alt="After" />
               ${pinsHtml}
@@ -136,7 +165,7 @@ export function renderVisual(root, state, ctx) {
     } else {
       stageHtml = `
         <div class="visual-frame">
-          <div class="visual-frame-head">${esc(v.label)} (click to pin feedback)</div>
+          <div class="visual-frame-head">${esc(v.label)}${readOnly ? "" : " (click to pin feedback)"}</div>
           <div class="pin-stage" data-pin-stage="1" data-pin-target="${esc(v.label)}">
             <img src="${esc(primaryImgUrl)}" alt="${esc(v.label)}" />
             ${pinsHtml}
@@ -146,12 +175,12 @@ export function renderVisual(root, state, ctx) {
     }
 
     const composerHtml =
-      ctx.activeComposer && ctx.activeComposer.surface === "dom"
+      !readOnly && ctx.activeComposer && ctx.activeComposer.surface === "dom"
         ? ctx.renderComposer(ctx.activeComposer)
         : "";
 
-    sections.push(toolbarHtml + stageHtml + composerHtml);
+    staticHtml = toolbarHtml + stageHtml + composerHtml;
   }
 
-  root.innerHTML = sections.join("\n");
+  staticEl.innerHTML = staticHtml;
 }

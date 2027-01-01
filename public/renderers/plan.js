@@ -1,49 +1,10 @@
 import { esc, renderMarkdown } from "../markdown.js";
 
-function splitPlanIntoSegments(md) {
-  const lines = String(md ?? "").split(/\r?\n/);
-  const segments = [];
-  let mdBuf = [];
-  let qIndex = 0;
-  let i = 0;
-
-  const flush = () => {
-    const text = mdBuf.join("\n");
-    if (text.trim()) segments.push({ type: "md", text });
-    mdBuf = [];
-  };
-
-  while (i < lines.length) {
-    const t = lines[i].trim();
-    if (t === ":::question" || t === ":::question-multi" || t === ":::question-text") {
-      flush();
-      qIndex += 1;
-      segments.push({ type: "question", index: qIndex - 1 });
-      i += 1;
-      while (i < lines.length && lines[i].trim() !== ":::") {
-        if (
-          lines[i].trim() === ":::question" ||
-          lines[i].trim() === ":::question-multi" ||
-          lines[i].trim() === ":::question-text"
-        ) {
-          break;
-        }
-        i += 1;
-      }
-      if (i < lines.length && lines[i].trim() === ":::") i += 1;
-      continue;
-    }
-    mdBuf.push(lines[i]);
-    i += 1;
-  }
-  flush();
-  return segments;
-}
-
-function renderQuestionCard(q, answer) {
+function renderQuestionCard(q, answer, readOnly) {
   const selected = answer ? answer.selected : q.defaultSelected ?? [];
   const note = answer?.note ?? "";
   const textVal = answer?.text ?? "";
+  const dis = readOnly ? " disabled" : "";
 
   const imagesHtml = (q.images ?? [])
     .map((img) => {
@@ -55,7 +16,7 @@ function renderQuestionCard(q, answer) {
 
   let inputHtml = "";
   if (q.kind === "text") {
-    inputHtml = `<textarea class="q-text" data-question-text="${esc(q.id)}" placeholder="Write your answer...">${esc(textVal)}</textarea>`;
+    inputHtml = `<textarea class="q-text" data-question-text="${esc(q.id)}" placeholder="Write your answer..."${dis}>${esc(textVal)}</textarea>`;
   } else {
     const inputType = q.kind === "multi" ? "checkbox" : "radio";
     inputHtml = q.choices
@@ -72,7 +33,7 @@ function renderQuestionCard(q, answer) {
         return `
           <label class="choice ${isSelected ? "selected" : ""}">
             <input type="${inputType}" name="q-${esc(q.id)}" value="${esc(choice.label)}"
-              data-question-id="${esc(q.id)}" data-question-kind="${esc(q.kind)}" ${isSelected ? "checked" : ""} />
+              data-question-id="${esc(q.id)}" data-question-kind="${esc(q.kind)}" ${isSelected ? "checked" : ""}${dis} />
             <span>
               <strong>${esc(choice.label)}</strong>
               ${choice.recommended ? '<span class="rec-badge">Recommended</span>' : ""}
@@ -99,7 +60,7 @@ function renderQuestionCard(q, answer) {
       ${imagesHtml}
       ${inputHtml}
       <input class="q-note" type="text" placeholder="Optional note for ${esc(q.id)}..."
-        data-question-note="${esc(q.id)}" value="${esc(note)}" />
+        data-question-note="${esc(q.id)}" value="${esc(note)}"${dis} />
     </div>`;
 }
 
@@ -110,6 +71,7 @@ export function renderPlan(root, state, ctx) {
     return;
   }
 
+  const readOnly = Boolean(ctx.isReadOnly);
   const planAnns = state.annotations.filter((a) => a.surface === "plan");
   const annCountBySection = new Map();
   for (const a of planAnns) {
@@ -122,21 +84,43 @@ export function renderPlan(root, state, ctx) {
       ? `<div class="diff-notice">${state.parseWarnings.map((w) => `Line ${w.line}: ${esc(w.message)}`).join("<br>")}</div>`
       : "";
 
-  const segments = splitPlanIntoSegments(state.planMarkdown);
-  const bodyHtml = segments
-    .map((seg) => {
-      if (seg.type === "md") {
-        return renderMarkdown(seg.text, {
-          sessionId: state.sessionId,
-          headingCommentButtons: true,
-          annotationCountBySection: annCountBySection,
-        });
-      }
-      const q = state.questions[seg.index];
-      if (!q) return "";
-      return renderQuestionCard(q, state.answers[q.id]);
-    })
-    .join("\n");
+  const composerHtml =
+    !readOnly && ctx.activeComposer && ctx.activeComposer.surface === "plan"
+      ? ctx.renderComposer(ctx.activeComposer)
+      : "";
+  const composerAnchor = !readOnly && ctx.activeComposer?.surface === "plan"
+    ? ctx.activeComposer.anchor
+    : null;
+  let composerMounted = false;
+
+  const mdOptions = {
+    sessionId: state.sessionId,
+    headingCommentButtons: true,
+    annotationCountBySection: annCountBySection,
+    readOnly,
+    inlineComposerAnchor: composerAnchor,
+    inlineComposerHtml: composerHtml,
+    onComposerMounted: () => { composerMounted = true; },
+  };
+
+  let bodyHtml = "";
+  if (Array.isArray(state.planSegments) && state.planSegments.length > 0) {
+    bodyHtml = state.planSegments
+      .map((seg) => {
+        if (seg.type === "markdown") {
+          return renderMarkdown(seg.content, mdOptions);
+        }
+        if (seg.type === "question" && seg.question) {
+          return renderQuestionCard(seg.question, state.answers[seg.question.id], readOnly);
+        }
+        return "";
+      })
+      .join("\n");
+  } else {
+    bodyHtml = renderMarkdown(state.planMarkdown, mdOptions);
+  }
+
+  const fallbackComposerHtml = composerHtml && !composerMounted ? composerHtml : "";
 
   const inlineAnnsHtml =
     planAnns.length > 0
@@ -151,10 +135,5 @@ export function renderPlan(root, state, ctx) {
         </div>`
       : "";
 
-  const composerHtml =
-    ctx.activeComposer && ctx.activeComposer.surface === "plan"
-      ? ctx.renderComposer(ctx.activeComposer)
-      : "";
-
-  root.innerHTML = `<div class="plan-content">${warningsHtml}${bodyHtml}${composerHtml}${inlineAnnsHtml}</div>`;
+  root.innerHTML = `<div class="plan-content">${warningsHtml}${bodyHtml}${fallbackComposerHtml}${inlineAnnsHtml}</div>`;
 }

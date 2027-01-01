@@ -32,14 +32,13 @@ Code diffs stay fast and native inside your editor when you want them there. bat
 | **Walkthrough** | Shows a plain-English summary (`--summary` JSON/MD or auto-derived from `git diff`), files changed since last round, and per-annotation agent verdicts (`fixed`, `disputed`, `deferred`, `question`) with **Accept fix** and **Re-open** actions. |
 | **Visual & Live App** | Pairs side-by-side / overlay clip-path screenshot sliders and numbered pins with a loopback-only reverse proxy (`--url http://localhost:3000`). A closed Shadow DOM picker captures `componentHint`, `selector`, `route`, `viewport`, computed styles, and redacted HTML — with HMR/WebSockets and cookies preserved. |
 | **Plan & Questions** | Renders Markdown plans with inline `:::question`, `:::question-multi`, and `:::question-text` cards plus settled `- [x]` choices in document order. |
-| **Diff Preview** | Displays parsed unified diffs (`--base` auto-detected) and syncs live gutter comments from native IDE/ADE adapters over SSE. |
-| **Diagram** | Opens optional Mermaid (`.mmd`) architecture and flow diagrams alongside the review session (`--diagram`). |
+| **Diff Preview** | Defaults to round-delta (`Changed since Round N`) on Round 2+ with opt-in full unified diffs (`--base` auto-detected) and live gutter comment sync from native IDE/ADE adapters over SSE. |
 
 ## How the loop works
 
 ```mermaid
 flowchart LR
-  A["Coding agent"] -->|"node baton.ts --json"| B["Persistent daemon<br/>localhost:4310/s/&lt;id&gt;"]
+  A["Coding agent"] -->|"node baton.ts --json"| B["Persistent daemon<br/>127.0.0.1:4310/s/&lt;id&gt;"]
   B --> C["Human review<br/>Walkthrough · DOM · Visual · Plan · Diff"]
   C -->|"Approve"| D["Exit 0 — done"]
   C -->|"Send Feedback"| E["Exit 1 — ReviewDecision v2 JSON"]
@@ -47,7 +46,7 @@ flowchart LR
   C -->|"Dismiss"| F["Exit 1 — stop"]
 ```
 
-- **One persistent daemon** on `http://localhost:4310` reuses your open browser tab across rounds over SSE instead of spawning new ports.
+- **One persistent daemon** on `http://127.0.0.1:4310` reuses your open browser tab across rounds over SSE instead of spawning new ports (same loopback host as the live-app proxy so `SameSite` cookies work).
 - **Repo-scoped sessions** (`/s/<sessionId>`) keep concurrent checkouts isolated.
 - **Explicit verdicts** carry forward round to round so every piece of feedback ends up `accepted`, `reopened`, `disputed`, or `deferred`.
 
@@ -56,14 +55,13 @@ flowchart LR
 Requires **Node.js >= 24.0.0**. No `npm install` needed.
 
 ```bash
-# Full demo: walkthrough, plan questions, before/after SVGs, and Mermaid diagram
+# Full demo: walkthrough, plan questions, and before/after SVGs
 node baton.ts \
   --json \
   --summary examples/summary-bulk-actions.json \
   --plan examples/plan-bulk-actions.md \
   --before examples/card-before.svg \
-  --after examples/card-after.svg \
-  --diagram examples/task-flow.mmd
+  --after examples/card-after.svg
 
 # Live-app DOM annotation against a running dev server (no browser extension)
 node baton.ts --json --url http://localhost:3000
@@ -93,7 +91,6 @@ node baton.ts --close-all               # stop the daemon and close all sessions
 | `--plan <path>` | Markdown plan with `:::question`, `:::question-multi`, or `:::question-text` blocks |
 | `--summary <path>` | Walkthrough summary (`.json` or `.md`); auto-derived from git diff when omitted |
 | `--resolutions <path>` | Agent verdicts JSON for previous-round annotations |
-| `--diagram <path>` | Mermaid (`.mmd`) diagram source to inspect |
 | `--base <ref>` | Git base ref to diff against (auto-detected if omitted) |
 | `--before <path>` / `--after <path>` | Before/after screenshot or SVG assets for the comparison slider |
 | `--url <url>` | Local app URL (`http://localhost:PORT/`) to proxy for live DOM annotation |
@@ -143,13 +140,19 @@ baton stays strictly loopback-only and stores its owner-only (`0600`) runtime di
 | `src/baton.ts` | CLI launcher (`node:util` `parseArgs`, daemon reuse, stderr URL, stdout JSON/prompt) |
 | `public/` | Modular zero-build browser UI (`app.js`, `markdown.js`, `renderers/*.js`, `inspector.js`) |
 | `assets/` | Brand mark (`icon.svg`, `icon.png`) and README/GitHub social banner (`social-preview.svg`, `social-preview.png`) |
-| `examples/` | Sample card SVGs, Markdown plan, walkthrough summary, round-2 verdicts, and Mermaid flow |
+| `examples/` | Sample card SVGs, Markdown plan, walkthrough summary, and round-2 verdicts |
 | `docs/editor-adapter-protocol.md` | Two-way IDE/ADE gutter sync contract |
 | `test/` | Built-in `node:test` unit, store, proxy, and end-to-end server tests |
 
-## baton vs Plannotator
+## When to use baton vs Plannotator
 
-Use **Plannotator** for PR/MR reviews (GitHub, GitLab, Bitbucket, Forgejo), multi-VCS diffs (JJ, GitButler, P4), interactive Mermaid/Graphviz node comments, async Inbox, and host plan-exit hooks. Use **baton** when you want one tiny, hackable loopback tab tuned for multi-round agent comprehension, before/after screenshot sliders, and live-app DOM annotation with round-over-round verdicts.
+| Review task | Use |
+| --- | --- |
+| PR/MR, JJ/GitButler/P4, or pure code diff | `plannotator review` |
+| `.mmd` / `.dot` diagrams or standalone plan/doc sign-off | `plannotator annotate` (`--gate --json` to approve) |
+| Async non-blocking questions or updates | `plannotator inbox` |
+| Multi-round UI, visual slider, or live-app DOM fix loop with verdicts | `baton` |
+| Quick one-line edit with no visual or multi-round tracking | Plain chat |
 
 ## Development
 

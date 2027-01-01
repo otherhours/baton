@@ -53,16 +53,23 @@ export async function refExists(repoRoot: string, ref: string): Promise<boolean>
 }
 
 export async function resolveDefaultBaseRef(repoRoot: string): Promise<string | null> {
-  const candidates: string[] = ["main", "master"];
+  const branch = await runGit(repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  const currentBranch = branch.ok ? branch.stdout.trim() : "";
   const originHead = await runGit(repoRoot, [
     "symbolic-ref",
     "--short",
     "refs/remotes/origin/HEAD",
   ]);
+  const remoteCandidates: string[] = [];
   if (originHead.ok && originHead.stdout.trim()) {
-    candidates.push(originHead.stdout.trim());
+    remoteCandidates.push(originHead.stdout.trim());
   }
-  candidates.push("origin/main", "origin/master", "HEAD");
+  remoteCandidates.push("origin/main", "origin/master");
+
+  const candidates: string[] =
+    currentBranch === "main" || currentBranch === "master"
+      ? [...remoteCandidates, "main", "master", "HEAD"]
+      : ["main", "master", ...remoteCandidates, "HEAD"];
 
   for (const candidate of candidates) {
     if (await refExists(repoRoot, candidate)) return candidate;
@@ -264,12 +271,9 @@ export async function loadDiff(
 }
 
 function serializeFileLines(file: DiffFile): string[] {
-  return file.lines.map((line) => {
-    if (line.kind === "add") return `+${line.text}`;
-    if (line.kind === "del") return `-${line.text}`;
-    if (line.kind === "hunk") return line.text;
-    return ` ${line.text}`;
-  });
+  return file.lines
+    .filter((line) => line.kind === "add" || line.kind === "del")
+    .map((line) => (line.kind === "add" ? `+${line.text}` : `-${line.text}`));
 }
 
 function multisetLineDelta(prevLines: string[], currLines: string[]): {
@@ -321,7 +325,66 @@ export function computeRoundFileDeltas(
         path,
         status: "added",
         addedLines: curr.filter((l) => l.startsWith("+")).length,
+        removedLines: curr.filter((l) => l.startsWith("-")).length,
+      });
+      continue;
+    }
+    if (prev && !curr) {
+      deltas.push({
+        path,
+        status: "removed",
+        addedLines: 0,
+        removedLines: prev.length,
+      });
+      continue;
+    }
+    const prevLines = prev ?? [];
+    const currLines = curr ?? [];
+    if (prevLines.join("\n") === currLines.join("\n")) {
+      deltas.push({
+        path,
+        status: "unchanged",
+        addedLines: 0,
         removedLines: 0,
+      });
+      continue;
+    }
+    const { added, removed } = multisetLineDelta(prevLines, currLines);
+    deltas.push({
+      path,
+      status: "modified",
+      addedLines: added.length,
+      removedLines: removed.length,
+    });
+  }
+
+  return deltas;
+}
+
+export interface RoundFileDeltaPreview extends RoundFileDelta {
+  patchDelta: string;
+}
+
+export function computeRoundFileDeltaPreviews(
+  prevPatchText: string,
+  currentFiles: DiffFile[],
+): RoundFileDeltaPreview[] {
+  const prevFiles = parseUnifiedDiff(prevPatchText);
+  const prevMap = new Map(prevFiles.map((f) => [f.path, serializeFileLines(f)]));
+  const currMap = new Map(currentFiles.map((f) => [f.path, serializeFileLines(f)]));
+  const allPaths = [...new Set([...prevMap.keys(), ...currMap.keys()])].sort();
+
+  const deltas: RoundFileDeltaPreview[] = [];
+
+  for (const path of allPaths) {
+    const prev = prevMap.get(path);
+    const curr = currMap.get(path);
+    if (!prev && curr) {
+      deltas.push({
+        path,
+        status: "added",
+        addedLines: curr.filter((l) => l.startsWith("+")).length,
+        removedLines: curr.filter((l) => l.startsWith("-")).length,
         patchDelta: curr.slice(0, 60).join("\n"),
       });
       continue;
@@ -331,7 +394,7 @@ export function computeRoundFileDeltas(
         path,
         status: "removed",
         addedLines: 0,
-        removedLines: prev.filter((l) => l.startsWith("+") || l.startsWith("-")).length,
+        removedLines: prev.length,
         patchDelta: "Removed from diff since previous round.",
       });
       continue;
@@ -350,8 +413,8 @@ export function computeRoundFileDeltas(
     }
     const { added, removed } = multisetLineDelta(prevLines, currLines);
     const previewLines = [
-      ...removed.slice(0, 20).map((l) => `-${l}`),
-      ...added.slice(0, 20).map((l) => `+${l}`),
+      ...removed.slice(0, 20).map((l) => `removed: ${l}`),
+      ...added.slice(0, 20).map((l) => `added: ${l}`),
     ];
     deltas.push({
       path,
