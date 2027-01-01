@@ -40,6 +40,7 @@ export interface ServerOptions {
 export interface RunningReviewServer {
   url: string;
   port: number;
+  getSnapshot: () => ReviewSessionSnapshot;
   waitForDecision: () => Promise<ReviewDecision>;
   close: () => Promise<void>;
 }
@@ -98,49 +99,199 @@ export async function startReviewServer(
   const requestedPort = options.port ?? 4310;
   const repoRoot = resolve(options.repoRoot ?? defaultRepoRoot);
   const planPath = options.planPath ?? "examples/plan-bulk-actions.md";
-  const baseRef = options.baseRef ?? "main";
+  const explicitBaseRef = options.baseRef?.trim() || undefined;
+  const requestedBaseRef = explicitBaseRef ?? "auto";
   const sessionId = options.sessionId ?? "demo-session";
   const beforeFile = options.beforePath ? resolve(repoRoot, options.beforePath) : undefined;
   const afterFile = options.afterPath ? resolve(repoRoot, options.afterPath) : undefined;
   const appUrl = isSafeHttpUrl(options.appUrl) ? options.appUrl : undefined;
   const draftFile = join(defaultDraftsDir, `${sessionId}.json`);
 
-  function runGit(args: string[]): string {
+  interface GitResult {
+    ok: boolean;
+    stdout: string;
+    stderr: string;
+  }
+
+  function runGit(args: string[]): GitResult {
     try {
-      return execFileSync("git", args, {
+      const stdout = execFileSync("git", args, {
         cwd: repoRoot,
         encoding: "utf8",
+        maxBuffer: 20 * 1024 * 1024,
         stdio: ["ignore", "pipe", "pipe"],
       });
+      return { ok: true, stdout, stderr: "" };
     } catch (err) {
-      if (
-        err &&
-        typeof err === "object" &&
-        "stdout" in err &&
-        typeof err.stdout === "string"
-      ) {
-        return err.stdout;
-      }
-      return "";
+      const stdout =
+        err && typeof err === "object" && "stdout" in err && typeof err.stdout === "string"
+          ? err.stdout
+          : "";
+      const stderr =
+        err && typeof err === "object" && "stderr" in err && typeof err.stderr === "string"
+          ? err.stderr
+          : err instanceof Error
+            ? err.message
+            : "";
+      return { ok: false, stdout, stderr };
     }
   }
 
-  function loadDiffFiles(): DiffFile[] {
-    const chunks: string[] = [];
-    const tracked = runGit(["diff", "--unified=3", baseRef]);
-    if (tracked.trim()) chunks.push(tracked);
+  function refExists(ref: string): boolean {
+    return runGit(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).ok;
+  }
 
-    const untrackedRaw = runGit([
+  function resolveDefaultBaseRef(): string | null {
+    const candidates: string[] = ["main", "master"];
+    const originHead = runGit(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
+    if (originHead.ok && originHead.stdout.trim()) {
+      candidates.push(originHead.stdout.trim());
+    }
+    candidates.push("origin/main", "origin/master", "HEAD");
+
+    for (const candidate of candidates) {
+      if (refExists(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  function collectUntrackedDiffs(): string[] {
+    const chunks: string[] = [];
+    const untracked = runGit([
+      "-c",
+      "core.quotepath=false",
       "ls-files",
       "--others",
       "--exclude-standard",
     ]);
-    for (const file of untrackedRaw.split(/\r?\n/).filter(Boolean)) {
-      const patch = runGit(["diff", "--no-index", "--unified=3", "/dev/null", file]);
-      if (patch.trim()) chunks.push(patch);
+    if (!untracked.ok) return chunks;
+    for (const file of untracked.stdout.split(/\r?\n/).filter(Boolean)) {
+      const patch = runGit([
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-index",
+        "--unified=3",
+        "/dev/null",
+        file,
+      ]);
+      // `git diff --no-index` exits 1 when differences exist, while writing the patch to stdout.
+      if (patch.stdout.trim()) chunks.push(patch.stdout);
+    }
+    return chunks;
+  }
+
+  function diffAgainst(ref: string): { files: DiffFile[]; error?: string } {
+    const chunks: string[] = [];
+    const tracked = runGit([
+      "-c",
+      "core.quotepath=false",
+      "diff",
+      "--no-color",
+      "--no-ext-diff",
+      "--unified=3",
+      ref,
+    ]);
+    if (!tracked.ok && !tracked.stdout.trim()) {
+      return {
+        files: [],
+        error: tracked.stderr.trim() || `git diff failed against "${ref}".`,
+      };
+    }
+    if (tracked.stdout.trim()) chunks.push(tracked.stdout);
+    chunks.push(...collectUntrackedDiffs());
+    return { files: parseUnifiedDiff(chunks.join("\n")) };
+  }
+
+  interface LoadedDiff {
+    resolvedBaseRef: string | null;
+    diffFallbackReason?: string;
+    diffError?: string;
+    files: DiffFile[];
+  }
+
+  function loadDiffFiles(): LoadedDiff {
+    const insideRepo = runGit(["rev-parse", "--is-inside-work-tree"]);
+    if (!insideRepo.ok) {
+      return {
+        resolvedBaseRef: null,
+        diffError: `Not a git repository: ${repoRoot}`,
+        files: [],
+      };
     }
 
-    return parseUnifiedDiff(chunks.join("\n"));
+    if (explicitBaseRef) {
+      if (!refExists(explicitBaseRef)) {
+        return {
+          resolvedBaseRef: null,
+          diffError: `Base ref "${explicitBaseRef}" could not be resolved in this git repository.`,
+          files: [],
+        };
+      }
+      const result = diffAgainst(explicitBaseRef);
+      return {
+        resolvedBaseRef: explicitBaseRef,
+        diffError: result.error,
+        files: result.files,
+      };
+    }
+
+    const defaultRef = resolveDefaultBaseRef();
+    if (!defaultRef) {
+      const chunks: string[] = [];
+      const staged = runGit([
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--cached",
+        "--no-color",
+        "--no-ext-diff",
+        "--unified=3",
+      ]);
+      const unstaged = runGit([
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--unified=3",
+      ]);
+      if (staged.stdout.trim()) chunks.push(staged.stdout);
+      if (unstaged.stdout.trim()) chunks.push(unstaged.stdout);
+      chunks.push(...collectUntrackedDiffs());
+      return {
+        resolvedBaseRef: null,
+        diffFallbackReason: "Repository has no commits yet; showing staged, unstaged, and untracked changes.",
+        files: parseUnifiedDiff(chunks.join("\n")),
+      };
+    }
+
+    const primary = diffAgainst(defaultRef);
+    if (primary.files.length > 0 || primary.error) {
+      return {
+        resolvedBaseRef: defaultRef,
+        diffError: primary.error,
+        files: primary.files,
+      };
+    }
+
+    if (refExists("HEAD~1")) {
+      const fallback = diffAgainst("HEAD~1");
+      if (fallback.files.length > 0) {
+        return {
+          resolvedBaseRef: "HEAD~1",
+          diffFallbackReason: `No changes vs ${defaultRef}; showing latest commit (HEAD~1 to working tree).`,
+          files: fallback.files,
+        };
+      }
+    }
+
+    return {
+      resolvedBaseRef: defaultRef,
+      files: [],
+    };
   }
 
   function loadPlanMarkdown(): string {
@@ -190,13 +341,18 @@ export async function startReviewServer(
 
   function buildSnapshot(): ReviewSessionSnapshot {
     const planMarkdown = loadPlanMarkdown();
+    const diff = loadDiffFiles();
     return {
       sessionId,
       repoRoot,
       planPath,
       planMarkdown,
       questions: parsePlanQuestions(planMarkdown),
-      diffFiles: loadDiffFiles(),
+      baseRef: requestedBaseRef,
+      resolvedBaseRef: diff.resolvedBaseRef,
+      diffFallbackReason: diff.diffFallbackReason,
+      diffError: diff.diffError,
+      diffFiles: diff.files,
       visual: buildVisual(),
       annotations: draft.annotations,
       answers: draft.answers,
@@ -434,6 +590,7 @@ export async function startReviewServer(
   return {
     url: liveUrl,
     port: addr.port,
+    getSnapshot: buildSnapshot,
     waitForDecision: () => decisionPromise,
     close: async () => {
       for (const client of sseClients) {
@@ -458,7 +615,7 @@ function readFlag(name: string): string | undefined {
 if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number.parseInt(readFlag("--port") ?? "4310", 10);
   const planPath = readFlag("--plan") ?? "examples/plan-bulk-actions.md";
-  const baseRef = readFlag("--base") ?? "main";
+  const baseRef = readFlag("--base");
   const beforePath = readFlag("--before");
   const afterPath = readFlag("--after");
   const appUrl = readFlag("--url");
@@ -473,8 +630,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     once: false,
   });
 
+  const snap = running.getSnapshot();
   console.log(`Hybrid Review Server listening at ${running.url}`);
-  console.log(`Plan: ${planPath} | Base ref: ${baseRef}`);
+  console.log(
+    `Plan: ${planPath} | Base ref: ${snap.resolvedBaseRef ?? snap.baseRef} | Diff files: ${snap.diffFiles.length}`,
+  );
+  if (snap.diffFallbackReason) console.log(`Diff note: ${snap.diffFallbackReason}`);
+  if (snap.diffError) console.log(`Diff error: ${snap.diffError}`);
   if (beforePath || afterPath || appUrl) {
     console.log(
       `Visual: before=${beforePath ?? "none"} after=${afterPath ?? "none"} url=${appUrl ?? "none"}`,

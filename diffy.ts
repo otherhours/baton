@@ -36,7 +36,7 @@ if (Number.isNaN(port) || port < 0 || port > 65535) {
 }
 
 const planPath = getFlag("--plan") ?? "examples/plan-bulk-actions.md";
-const baseRef = getFlag("--base") ?? "main";
+const baseRef = getFlag("--base");
 const beforePath = getFlag("--before");
 const afterPath = getFlag("--after");
 const appUrl = getFlag("--url");
@@ -67,7 +67,17 @@ const running = await startReviewServer({
 });
 
 // Status always goes to stderr so stdout stays clean for JSON or prompt parsing.
+const snap = running.getSnapshot();
 console.error(`diffy session ready: ${running.url}`);
+console.error(
+  `diffy diff ready: base=${snap.resolvedBaseRef ?? snap.baseRef} files=${snap.diffFiles.length}`,
+);
+if (snap.diffFallbackReason) {
+  console.error(`diffy diff note: ${snap.diffFallbackReason}`);
+}
+if (snap.diffError) {
+  console.error(`diffy diff error: ${snap.diffError}`);
+}
 if (beforePath || afterPath || appUrl) {
   console.error(
     `diffy visual attached: before=${beforePath ?? "none"} after=${afterPath ?? "none"} url=${appUrl ?? "none"}`,
