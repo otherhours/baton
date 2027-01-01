@@ -17,17 +17,34 @@ function renderDomDetails(dom) {
     </div>`;
 }
 
+export function filterAnnotations(annotations, trayFilter) {
+  return (annotations ?? []).filter((ann) => {
+    if (trayFilter === "open") return ann.status === "open" || ann.status === "reopened";
+    if (trayFilter === "resolved") {
+      return ann.status === "addressed" || ann.status === "accepted" || ann.status === "deferred" || ann.status === "disputed";
+    }
+    return true;
+  });
+}
+
 export function renderTray(state, ctx) {
   if (!state) return;
+  const readOnly = Boolean(ctx.isReadOnly);
+  const dis = readOnly ? " disabled" : "";
   const ansCount = Object.keys(state.answers).length;
   document.getElementById("ann-count").textContent = String(state.annotations.length);
   document.getElementById("stats-pill").textContent =
     `${state.annotations.length} annotation${state.annotations.length === 1 ? "" : "s"} · ${ansCount} answer${ansCount === 1 ? "" : "s"}`;
 
   const notesEl = document.getElementById("summary-notes");
+  notesEl.disabled = readOnly;
   if (document.activeElement !== notesEl && state.notes && !notesEl.value) {
     notesEl.value = state.notes;
   }
+
+  document.querySelectorAll("[data-decision]").forEach((btn) => {
+    btn.disabled = readOnly;
+  });
 
   const phaseLabels = {
     reviewing: `Round ${state.roundNumber} · Waiting`,
@@ -51,13 +68,7 @@ export function renderTray(state, ctx) {
     btn.classList.toggle("active", btn.dataset.trayFilter === ctx.trayFilter);
   });
 
-  const filtered = state.annotations.filter((ann) => {
-    if (ctx.trayFilter === "open") return ann.status === "open" || ann.status === "reopened";
-    if (ctx.trayFilter === "resolved") {
-      return ann.status === "addressed" || ann.status === "accepted" || ann.status === "deferred" || ann.status === "disputed";
-    }
-    return true;
-  });
+  const filtered = filterAnnotations(state.annotations, ctx.trayFilter);
 
   const listEl = document.getElementById("annotations-root");
   if (filtered.length === 0) {
@@ -72,8 +83,8 @@ export function renderTray(state, ctx) {
             <div class="resolution-box ${esc(res.verdict)}">
               <strong>${esc(res.verdict)}</strong> (R${res.resolvedInRound}): ${esc(res.explanation)}
               <div class="btn-row" style="margin-top:5px">
-                ${ann.status !== "accepted" ? `<button type="button" class="ghost" data-ann-status="accepted" data-ann-id="${esc(ann.id)}">Accept fix</button>` : ""}
-                ${ann.status !== "reopened" ? `<button type="button" class="ghost" data-ann-status="reopened" data-ann-id="${esc(ann.id)}">Re-open</button>` : ""}
+                ${ann.status !== "accepted" ? `<button type="button" class="ghost" data-ann-status="accepted" data-ann-id="${esc(ann.id)}"${dis}>Accept fix</button>` : ""}
+                ${ann.status !== "reopened" ? `<button type="button" class="ghost" data-ann-status="reopened" data-ann-id="${esc(ann.id)}"${dis}>Re-open</button>` : ""}
               </div>
             </div>`
           : "";
@@ -87,7 +98,7 @@ export function renderTray(state, ctx) {
               </button>
               <span class="btn-row">
                 ${statusChip}
-                <button type="button" class="danger-ghost" data-del-id="${esc(ann.id)}">Remove</button>
+                <button type="button" class="danger-ghost" data-del-id="${esc(ann.id)}"${dis}>Remove</button>
               </span>
             </div>
             <div>${esc(ann.comment)}</div>

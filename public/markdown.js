@@ -58,7 +58,15 @@ export function inlineMd(text, sessionId) {
 }
 
 export function renderMarkdown(markdown, options = {}) {
-  const { sessionId, headingCommentButtons = false, annotationCountBySection } = options;
+  const {
+    sessionId,
+    headingCommentButtons = false,
+    annotationCountBySection,
+    readOnly = false,
+    inlineComposerAnchor = null,
+    inlineComposerHtml = "",
+    onComposerMounted,
+  } = options;
   const lines = String(markdown ?? "").split(/\r?\n/);
   const out = [];
   let inCode = false;
@@ -115,9 +123,13 @@ export function renderMarkdown(markdown, options = {}) {
       const badge = badgeCount > 0 ? ` <span class="pill">${badgeCount} note${badgeCount === 1 ? "" : "s"}</span>` : "";
       const commentBtn =
         headingCommentButtons && (level === 2 || level === 3)
-          ? `<span class="btn-row">${badge}<button type="button" class="ghost" data-plan-comment="${esc(rawTitle)}">Comment</button></span>`
+          ? `<span class="btn-row">${badge}<button type="button" class="ghost" data-plan-comment="${esc(rawTitle)}"${readOnly ? " disabled" : ""}>Comment</button></span>`
           : "";
       out.push(`<h${level} data-plan-heading="${esc(rawTitle)}"><span>${inlineMd(rawTitle, sessionId)}</span>${commentBtn}</h${level}>`);
+      if (inlineComposerHtml && inlineComposerAnchor === `section: ${rawTitle}`) {
+        out.push(inlineComposerHtml);
+        if (typeof onComposerMounted === "function") onComposerMounted();
+      }
       continue;
     }
 

@@ -3,14 +3,18 @@ import {
   existsSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
 } from "node:fs";
 import { extname, join } from "node:path";
 import type {
   AnnotationResolution,
   ReviewAnnotation,
+  ReviewDecision,
   ReviewDraft,
   ReviewRound,
+  ReviewSummary,
+  SessionPhase,
 } from "./protocol.ts";
 import {
   atomicWriteFileSync,
@@ -35,10 +39,20 @@ export interface StoredSessionRecord {
   sessionId: string;
   repoRoot: string;
   planPath: string | null;
-  diagramPath: string | null;
   baseRef: string;
   explicitBaseRef?: string;
   appUrl?: string;
+  beforeAssetName?: string;
+  afterAssetName?: string;
+  beforeHash?: string;
+  afterHash?: string;
+  beforeLabel?: string;
+  afterLabel?: string;
+  liveMode?: "iframe" | "tab" | "snippet";
+  insecureLocalhost?: boolean;
+  summaryOverride?: ReviewSummary | null;
+  phase?: SessionPhase;
+  lastDecision?: ReviewDecision | null;
   currentRound: number;
   draft: ReviewDraft;
   annotations: ReviewAnnotation[];
@@ -88,6 +102,12 @@ export class SessionStore {
 
   private sessionFile(sessionId: string): string {
     return join(this.sessionDir(sessionId), "session.json");
+  }
+
+  hasSession(sessionId: string): boolean {
+    const safe = sanitizeSessionId(sessionId);
+    const path = join(confinePath(this.sessionsDir, safe), "session.json");
+    return existsSync(path);
   }
 
   loadSession(sessionId: string): StoredSessionRecord | null {
@@ -168,6 +188,14 @@ export class SessionStore {
       return readFileSync(path, "utf8");
     } catch {
       return "";
+    }
+  }
+
+  deleteRounds(sessionId: string): void {
+    const safe = sanitizeSessionId(sessionId);
+    const dir = join(confinePath(this.sessionsDir, safe), "rounds");
+    if (existsSync(dir)) {
+      rmSync(dir, { recursive: true, force: true });
     }
   }
 

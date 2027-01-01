@@ -224,8 +224,8 @@ export function sanitizeDomAnchor(input: unknown): DomAnchor | undefined {
       : undefined;
 
   return {
-    url: typeof raw.url === "string" ? raw.url.slice(0, 500) : raw.route.slice(0, 300),
-    route: raw.route.slice(0, 300),
+    url: typeof raw.url === "string" ? raw.url.slice(0, 1024) : raw.route.slice(0, 1024),
+    route: raw.route.slice(0, 1024),
     viewport: {
       width: Number(vp.width) || 0,
       height: Number(vp.height) || 0,
@@ -235,7 +235,7 @@ export function sanitizeDomAnchor(input: unknown): DomAnchor | undefined {
       x: Number(scroll.x) || 0,
       y: Number(scroll.y) || 0,
     },
-    selector: raw.selector.slice(0, 300),
+    selector: raw.selector.slice(0, 1024),
     fallbackSelectors,
     tagName: raw.tagName.slice(0, 40).toLowerCase(),
     role: typeof raw.role === "string" ? raw.role.slice(0, 40) : undefined,

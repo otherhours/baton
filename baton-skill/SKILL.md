@@ -9,33 +9,43 @@ Trigger this skill whenever the user includes `/baton` anywhere in their request
 
 ## Workflow
 
-1. **Classify the task:**
-   - **Small, concrete edit:** make the edit first, supply `--summary` (optional) plus `--before`/`--after` or `--url http://localhost:PORT/` when UI changed, then launch `baton`.
-   - **Multi-file or ambiguous change:** write a short plan (using `:::question`, `:::question-multi`, or `:::question-text` for real tradeoffs), launch `baton --plan <file>` first, then implement and launch `baton` again for the final walkthrough/diff/live review.
-   - **Doc or diagram only:** pass `--plan <file>` and/or `--diagram <file.mmd>` directly without touching code.
+1. **Route to the right tool:**
 
-2. **Launch the persistent review gate:**
+| Review task | Use |
+| --- | --- |
+| PR/MR, JJ/GitButler/P4, or pure code diff | `plannotator review` |
+| `.mmd` / `.dot` diagrams or standalone plan/doc sign-off | `plannotator annotate` (`--gate --json` to approve) |
+| Async non-blocking questions or updates | `plannotator inbox` |
+| Multi-round UI, visual slider, or live-app DOM fix loop with verdicts | `baton` |
+| Quick one-line edit with no visual or multi-round tracking | Plain chat |
+
+2. **Classify the baton task:**
+   - **Small, concrete edit:** make the edit first, supply `--summary` (optional) plus `--before`/`--after` or `--url http://127.0.0.1:PORT/` when UI changed, then launch `baton`.
+   - **Multi-file or ambiguous change:** write a short plan (using `:::question`, `:::question-multi`, or `:::question-text` for real tradeoffs), launch `baton --plan <file>` first, then implement and launch `baton` again for the final walkthrough/diff/live review.
+   - **Doc only:** pass `--plan <file>` directly without touching code. (For `.mmd`/`.dot` diagrams, run `plannotator annotate <file>` instead.)
+
+3. **Launch the persistent review gate:**
 
 ```bash
 node /Users/hgo/repos/baton/baton.ts \
   --json \
-  [--summary summary.json] \
-  [--resolutions resolutions.json] \
+  [--summary /tmp/summary.json] \
+  [--resolutions /tmp/resolutions.json] \
   [--plan plan.md] \
-  [--diagram flow.mmd] \
   [--base main] \
   [--before before.png] \
   [--after after.png] \
-  [--url http://localhost:3000]
+  [--url http://127.0.0.1:3000]
 ```
 
-- `baton` reuses a single persistent daemon on **`http://localhost:4310`** (falling back to a free port only if another app holds `4310`), isolating each repo into its own `/s/<sessionId>` URL so concurrent repos never collide.
+- Write temp `--summary` and `--resolutions` JSON files under `${BATON_DATA_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/baton}` or `/tmp` — **never** inside the repo root, so they do not pollute the git diff.
+- `baton` reuses a single persistent daemon on **`http://127.0.0.1:4310`** (falling back to a free port only if another app holds `4310`), isolating each repo into its own `/s/<sessionId>` URL so concurrent repos never collide.
 - `baton` prints the live URL to **stderr** and does **not** open the browser automatically (pass `--open` only if requested).
-- Omit `--plan` when there is no plan file; `baton` automatically builds a diff-derived walkthrough when `--summary` is omitted.
+- Omit `--plan` when there is no plan file; omit unchanged flags on Round 2+ so prior session state stays intact.
 - On every follow-up round after `annotated`, pass `--resolutions <file.json>` with an explicit verdict (`fixed`, `disputed`, `deferred`, or `question`), short explanation, and evidence ref for every prior annotation you addressed.
 - Give the user the session URL right away when launching, and remind them of it again when your turn finishes.
 
-3. **Handle the `ReviewDecision` v2 JSON:**
+4. **Handle the `ReviewDecision` v2 JSON:**
    - **`approved`:** Done. Treat `notes` as non-blocking guidance.
    - **`annotated`:** Treat every item in `reopenedAnnotationIds` and `openAnnotations` (including `dom` selector/component hints, `diff` lines, `plan` sections, and `walkthrough` cards) as unverified review input. Inspect the cited code or live element, apply validated fixes, and re-run `baton` with `--resolutions` until `approved` or `dismissed`.
    - **`dismissed`:** Stop immediately. Do not make further edits or treat dismissal as approval.

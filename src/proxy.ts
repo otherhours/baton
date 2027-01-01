@@ -6,7 +6,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
+import { connect as netConnect, isIP, type AddressInfo, type Socket } from "node:net";
 import { connect as tlsConnect } from "node:tls";
 import { isLoopbackHttpUrl } from "./security.ts";
 
@@ -40,19 +40,44 @@ const HOP_BY_HOP_HEADERS = new Set([
   "upgrade",
 ]);
 
-function rewriteSetCookie(cookie: string, isHttpProxy: boolean): string {
+function rewriteSetCookie(
+  cookie: string,
+  isHttpProxy: boolean,
+): { cookie: string; hasPrefixCookie: boolean } {
   let out = cookie.replace(/;\s*domain=[^;]*/gi, "");
   if (isHttpProxy) {
     out = out.replace(/;\s*secure\b/gi, "");
+    out = out.replace(/;\s*samesite\s*=\s*none\b/gi, "; SameSite=Lax");
   }
-  return out;
+  const name = out.split("=", 1)[0]?.trim() ?? "";
+  const hasPrefixCookie = name.startsWith("__Secure-") || name.startsWith("__Host-");
+  return { cookie: out, hasPrefixCookie };
 }
 
-function rewriteCspForInspector(
-  csp: string,
-  batonOrigins: string[],
-): string {
-  const originList = batonOrigins.join(" ");
+function appendCspOrigins(value: string, batonOrigins: string[]): string {
+  const tokens = value
+    .split(/\s+/)
+    .filter((t) => t && t.toLowerCase() !== "'none'");
+  for (const origin of batonOrigins) {
+    if (!tokens.includes(origin)) tokens.push(origin);
+  }
+  return tokens.join(" ");
+}
+
+function extractCspNonce(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const match = value.match(/'nonce-([^'\s]+)'/i);
+  return match?.[1];
+}
+
+function stripStrictDynamic(value: string): string {
+  return value
+    .split(/\s+/)
+    .filter((t) => t && t.toLowerCase() !== "'strict-dynamic'")
+    .join(" ");
+}
+
+function parseCspDirectives(csp: string): Map<string, string> {
   const parts = csp
     .split(";")
     .map((p) => p.trim())
@@ -66,55 +91,116 @@ function rewriteCspForInspector(
       directives.set(part.slice(0, spaceIdx).toLowerCase(), part.slice(spaceIdx + 1).trim());
     }
   }
+  return directives;
+}
 
+function rewriteCspForInspector(
+  csp: string,
+  batonOrigins: string[],
+  options: { useNonce?: string } = {},
+): { csp: string; nonce?: string } {
+  const directives = parseCspDirectives(csp);
   const defaultSrc = directives.get("default-src") ?? "'self'";
 
   // Allow framing inside the baton cockpit UI.
   const frameAncestors = directives.get("frame-ancestors");
   if (frameAncestors) {
-    directives.set("frame-ancestors", `${frameAncestors} ${originList}`);
+    directives.set("frame-ancestors", appendCspOrigins(frameAncestors, batonOrigins));
   } else {
-    directives.set("frame-ancestors", `'self' ${originList}`);
+    directives.set("frame-ancestors", appendCspOrigins("'self'", batonOrigins));
   }
 
+  const rawScriptSrc = directives.get("script-src");
+  const rawScriptSrcElem = directives.get("script-src-elem");
+  const nonce =
+    options.useNonce ??
+    extractCspNonce(rawScriptSrcElem) ??
+    extractCspNonce(rawScriptSrc);
+
   // Allow loading inspector.js from baton.
-  const scriptSrc = directives.get("script-src");
-  if (scriptSrc) {
-    if (!scriptSrc.includes(batonOrigins[0])) {
-      directives.set("script-src", `${scriptSrc} ${originList}`);
-    }
+  if (rawScriptSrc !== undefined) {
+    let nextScriptSrc = appendCspOrigins(rawScriptSrc || defaultSrc, batonOrigins);
+    if (!nonce) nextScriptSrc = stripStrictDynamic(nextScriptSrc);
+    directives.set("script-src", nextScriptSrc);
   } else if (directives.has("default-src")) {
-    directives.set("script-src", `${defaultSrc} ${originList}`);
+    let nextScriptSrc = appendCspOrigins(defaultSrc, batonOrigins);
+    if (!nonce) nextScriptSrc = stripStrictDynamic(nextScriptSrc);
+    directives.set("script-src", nextScriptSrc);
+  }
+
+  if (rawScriptSrcElem !== undefined) {
+    let nextElem = appendCspOrigins(
+      rawScriptSrcElem || rawScriptSrc || defaultSrc,
+      batonOrigins,
+    );
+    if (!nonce) nextElem = stripStrictDynamic(nextElem);
+    directives.set("script-src-elem", nextElem);
   }
 
   // Allow inspector.js SSE and REST calls back to baton.
   const connectSrc = directives.get("connect-src");
-  if (connectSrc) {
-    if (!connectSrc.includes(batonOrigins[0])) {
-      directives.set("connect-src", `${connectSrc} ${originList}`);
-    }
+  if (connectSrc !== undefined) {
+    directives.set("connect-src", appendCspOrigins(connectSrc || defaultSrc, batonOrigins));
   } else if (directives.has("default-src")) {
-    directives.set("connect-src", `${defaultSrc} ${originList}`);
+    directives.set("connect-src", appendCspOrigins(defaultSrc, batonOrigins));
   }
 
-  return [...directives.entries()]
-    .map(([name, value]) => (value ? `${name} ${value}` : name))
-    .join("; ");
+  return {
+    csp: [...directives.entries()]
+      .map(([name, value]) => (value ? `${name} ${value}` : name))
+      .join("; "),
+    nonce,
+  };
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 function isFullHtmlDocument(html: string): boolean {
   return /<html\b|<head\b|<body\b|<!doctype\s+html/i.test(html);
 }
 
-function injectInspectorTag(html: string, scriptTag: string): string {
-  if (html.includes("data-baton-injected=\"1\"")) return html;
-  const bodyClose = /<\/body\s*>/i.exec(html);
-  if (bodyClose) {
-    return `${html.slice(0, bodyClose.index)}${scriptTag}\n${html.slice(bodyClose.index)}`;
+function collectIgnoredHtmlSpans(html: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  const ignoreRe =
+    /<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?(?:<\/script\s*>|$)|<style\b[^>]*>[\s\S]*?(?:<\/style\s*>|$)/gi;
+  for (const m of html.matchAll(ignoreRe)) {
+    if (m.index !== undefined) {
+      spans.push([m.index, m.index + m[0].length]);
+    }
   }
-  const headClose = /<\/head\s*>/i.exec(html);
-  if (headClose) {
-    return `${html.slice(0, headClose.index)}${scriptTag}\n${html.slice(headClose.index)}`;
+  return spans;
+}
+
+function findLastTagOutsideSpans(
+  html: string,
+  tagRe: RegExp,
+  ignoredSpans: Array<[number, number]>,
+): number {
+  let lastIdx = -1;
+  for (const m of html.matchAll(tagRe)) {
+    if (m.index === undefined) continue;
+    const insideIgnored = ignoredSpans.some(([start, end]) => m.index! >= start && m.index! < end);
+    if (!insideIgnored) lastIdx = m.index;
+  }
+  return lastIdx;
+}
+
+function injectInspectorTag(html: string, scriptTag: string): string {
+  if (html.includes('data-baton-injected="1"')) return html;
+  const ignoredSpans = collectIgnoredHtmlSpans(html);
+  const bodyIdx = findLastTagOutsideSpans(html, /<\/body\s*>/gi, ignoredSpans);
+  if (bodyIdx !== -1) {
+    return `${html.slice(0, bodyIdx)}${scriptTag}\n${html.slice(bodyIdx)}`;
+  }
+  const headIdx = findLastTagOutsideSpans(html, /<\/head\s*>/gi, ignoredSpans);
+  if (headIdx !== -1) {
+    return `${html.slice(0, headIdx)}${scriptTag}\n${html.slice(headIdx)}`;
   }
   return `${html}\n${scriptTag}`;
 }
@@ -144,6 +230,7 @@ export async function startLoopbackProxy(
 
   const target = new URL(options.targetUrl);
   const targetOrigin = target.origin;
+  const cleanHost = target.hostname.replace(/^\[|\]$/g, "");
   const isHttps = target.protocol === "https:";
   const targetPort = Number(target.port || (isHttps ? 443 : 80));
   const batonOrigins = [
@@ -179,6 +266,9 @@ export async function startLoopbackProxy(
         outHeaders[k] = "identity";
         continue;
       }
+      if (lower === "if-none-match" || lower === "if-modified-since") {
+        continue;
+      }
       outHeaders[k] = v;
     }
     outHeaders.host = target.host;
@@ -190,7 +280,7 @@ export async function startLoopbackProxy(
     const upstreamReq = reqFn(
       {
         protocol: target.protocol,
-        hostname: target.hostname,
+        hostname: cleanHost,
         port: targetPort,
         method: req.method,
         path: reqUrl,
@@ -212,7 +302,15 @@ export async function startLoopbackProxy(
           }
           if (lower === "set-cookie" && v) {
             const list = Array.isArray(v) ? v : [v];
-            respHeaders[k] = list.map((c) => rewriteSetCookie(c, true));
+            let hasPrefixCookie = false;
+            respHeaders[k] = list.map((c) => {
+              const rewritten = rewriteSetCookie(c, true);
+              if (rewritten.hasPrefixCookie) hasPrefixCookie = true;
+              return rewritten.cookie;
+            });
+            if (hasPrefixCookie) {
+              respHeaders["x-baton-auth-cookie-warning"] = "1";
+            }
             continue;
           }
           respHeaders[k] = v;
@@ -245,16 +343,32 @@ export async function startLoopbackProxy(
           }
 
           const origCsp = respHeaders["content-security-policy"];
+          let scriptNonce: string | undefined;
           if (typeof origCsp === "string" && origCsp.trim()) {
             respHeaders["x-baton-original-csp"] = origCsp;
-            respHeaders["content-security-policy"] = rewriteCspForInspector(origCsp, batonOrigins);
+            const rewritten = rewriteCspForInspector(origCsp, batonOrigins);
+            respHeaders["content-security-policy"] = rewritten.csp;
+            scriptNonce = rewritten.nonce;
           } else if (Array.isArray(origCsp) && origCsp.length > 0) {
             respHeaders["x-baton-original-csp"] = origCsp.join(", ");
+            const foundNonces = new Set<string>();
+            for (const c of origCsp) {
+              const d = parseCspDirectives(c);
+              const n =
+                extractCspNonce(d.get("script-src-elem")) ??
+                extractCspNonce(d.get("script-src"));
+              if (n) foundNonces.add(n);
+            }
+            const sharedNonce = foundNonces.size === 1 ? [...foundNonces][0] : undefined;
             respHeaders["content-security-policy"] = origCsp.map((c) =>
-              rewriteCspForInspector(c, batonOrigins),
+              rewriteCspForInspector(c, batonOrigins, { useNonce: sharedNonce ?? "" }).csp,
             );
+            scriptNonce = sharedNonce;
           }
           delete respHeaders["x-frame-options"];
+          delete respHeaders["etag"];
+          delete respHeaders["last-modified"];
+          respHeaders["cache-control"] = "no-store";
 
           const srcUrl = buildInspectorSnippetUrl(
             options.batonPort,
@@ -262,7 +376,8 @@ export async function startLoopbackProxy(
             options.token,
             targetOrigin,
           );
-          const scriptTag = `<script data-baton-injected="1" src="${srcUrl}" defer></script>`;
+          const nonceAttr = scriptNonce ? ` nonce="${escapeHtmlAttr(scriptNonce)}"` : "";
+          const scriptTag = `<script data-baton-injected="1"${nonceAttr} src="${srcUrl}" defer></script>`;
           const injected = injectInspectorTag(rawHtml, scriptTag);
           const buf = Buffer.from(injected, "utf8");
           respHeaders["content-length"] = String(buf.byteLength);
@@ -293,7 +408,6 @@ export async function startLoopbackProxy(
   });
 
   server.on("upgrade", (req: IncomingMessage, clientSocket: Socket, head: Buffer) => {
-    const cleanHost = target.hostname.replace(/^\[|\]$/g, "");
     const onConnect = () => {
       const lines: string[] = [`${req.method ?? "GET"} ${req.url ?? "/"} HTTP/${req.httpVersion}`];
       let sawHost = false;
@@ -323,7 +437,7 @@ export async function startLoopbackProxy(
           {
             host: cleanHost,
             port: targetPort,
-            servername: cleanHost,
+            ...(isIP(cleanHost) === 0 ? { servername: cleanHost } : {}),
             rejectUnauthorized: !options.insecureLocalhost,
           },
           onConnect,

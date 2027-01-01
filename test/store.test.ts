@@ -58,6 +58,35 @@ describe("security helpers", () => {
     assert.equal(dom.cropDataUrl, undefined);
   });
 
+  it("caps url, route, and selector at 1024 chars instead of 300/500", () => {
+    const longUrl = `http://localhost:3000/items?q=${"u".repeat(1200)}`;
+    const longRoute = `/items?filter=${"r".repeat(1200)}`;
+    const longSelector = `${"div > ".repeat(220)}button`.slice(0, 1200);
+    const midRoute = `/items?filter=${"m".repeat(800)}`;
+    const midSelector = `body > ${"div > ".repeat(100)}span`;
+
+    const truncated = sanitizeDomAnchor({
+      url: longUrl,
+      route: longRoute,
+      selector: longSelector,
+      tagName: "button",
+    });
+    assert.ok(truncated);
+    assert.equal(truncated.url.length, 1024);
+    assert.equal(truncated.route.length, 1024);
+    assert.equal(truncated.selector.length, 1024);
+
+    const preserved = sanitizeDomAnchor({
+      url: `http://localhost:3000${midRoute}`,
+      route: midRoute,
+      selector: midSelector,
+      tagName: "span",
+    });
+    assert.ok(preserved);
+    assert.equal(preserved.route, midRoute);
+    assert.equal(preserved.selector, midSelector);
+  });
+
   it("generates deterministic repo session ids", () => {
     const a = defaultSessionIdForRepo("/tmp/My App");
     const b = defaultSessionIdForRepo("/tmp/My App");
@@ -76,7 +105,6 @@ describe("SessionStore", () => {
         sessionId: id,
         repoRoot: dir,
         planPath: null,
-        diagramPath: null,
         baseRef: "auto",
         currentRound: 1,
         draft: { sessionId: id, annotations: [], answers: {}, notes: "" },
@@ -107,7 +135,6 @@ describe("SessionStore", () => {
           planPath: null,
           diffPatchHash: "abc",
           visual: null,
-          diagram: null,
           resolutions: [],
         },
         "diff --git a/a.ts b/a.ts\n",

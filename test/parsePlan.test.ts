@@ -68,6 +68,39 @@ describe("parsePlan", () => {
     assert.equal(parsed.warnings.length, 1);
     assert.match(parsed.warnings[0].message, /Unclosed/);
   });
+
+  it("ignores :::question examples inside fenced code blocks", () => {
+    const md = [
+      "# Docs",
+      "",
+      "```markdown",
+      ":::question",
+      "Not a real question",
+      "- [ ] Fake A",
+      ":::",
+      "```",
+      "",
+      "~~~md",
+      ":::question-text",
+      "Also not real",
+      ":::",
+      "~~~",
+      "",
+      ":::question",
+      "Real question",
+      "- [ ] Real A",
+      ":::",
+    ].join("\n");
+
+    const parsed = parsePlan(md);
+    assert.equal(parsed.warnings.length, 0);
+    assert.equal(parsed.questions.length, 1);
+    assert.equal(parsed.questions[0].prompt, "Real question");
+    assert.equal(parsed.segments.length, 2);
+    assert.equal(parsed.segments[0].type, "markdown");
+    assert.match(parsed.segments[0].content, /Not a real question/);
+    assert.equal(parsed.segments[1].type, "question");
+  });
 });
 
 describe("parseUnifiedDiff", () => {

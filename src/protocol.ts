@@ -72,6 +72,7 @@ export interface ReviewAnnotation {
   comment: string;
   source: "ide-adapter" | "webview" | "inspector" | "agent";
   status: AnnotationStatus;
+  statusUpdatedInRound?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -94,7 +95,6 @@ export interface RoundFileDelta {
   status: "added" | "modified" | "removed" | "unchanged";
   addedLines: number;
   removedLines: number;
-  patchDelta: string;
 }
 
 export interface RoundDelta {
@@ -121,10 +121,9 @@ export interface VisualArtifact {
   liveMode?: "iframe" | "tab" | "snippet";
 }
 
-export interface DiagramArtifact {
-  path: string;
-  content: string;
-}
+export type PlanSegment =
+  | { type: "markdown"; content: string; startLine: number }
+  | { type: "question"; question: PlanQuestion };
 
 export interface QuestionImage {
   alt: string;
@@ -202,7 +201,6 @@ export interface ReviewRound {
   diffPatchHash: string;
   patchTruncated?: boolean;
   visual: VisualArtifact | null;
-  diagram: DiagramArtifact | null;
   decision?: DecisionKind;
   notes?: string;
   resolutions: AnnotationResolution[];
@@ -255,9 +253,9 @@ export interface ReviewSessionSnapshot {
   deltaFromPrevious: RoundDelta | null;
   planPath: string | null;
   planMarkdown: string;
+  planSegments: PlanSegment[];
   parseWarnings: ParseWarning[];
   questions: PlanQuestion[];
-  diagram: DiagramArtifact | null;
   baseRef: string;
   resolvedBaseRef: string | null;
   diffFallbackReason?: string;
@@ -271,6 +269,7 @@ export interface ReviewSessionSnapshot {
   phase: SessionPhase;
   lastDecision: ReviewDecision | null;
   activeSessions: SessionListItem[];
+  isHistorical?: boolean;
   updatedAt: string;
 }
 
@@ -311,6 +310,10 @@ export const VALID_ANNOTATION_STATUSES = new Set<AnnotationStatus>([
   "accepted",
   "reopened",
 ]);
+
+export function isOpenStatus(status: AnnotationStatus): boolean {
+  return status === "open" || status === "reopened";
+}
 
 export const VALID_VERDICTS = new Set<ResolutionVerdict>([
   "fixed",
@@ -439,7 +442,9 @@ export function formatAgentPrompt(
   }
 
   const accepted = annotations.filter(
-    (item) => acceptedIds.has(item.id) || item.status === "accepted",
+    (item) =>
+      (acceptedIds.has(item.id) || item.status === "accepted") &&
+      (item.statusUpdatedInRound === undefined || item.statusUpdatedInRound === roundNumber),
   );
   const reopened = annotations.filter(
     (item) => reopenedIds.has(item.id) || item.status === "reopened",
@@ -448,7 +453,7 @@ export function formatAgentPrompt(
     (item) =>
       !acceptedIds.has(item.id) &&
       !reopenedIds.has(item.id) &&
-      item.status !== "accepted" &&
+      isOpenStatus(item.status) &&
       item.status !== "reopened" &&
       item.roundCreated === roundNumber,
   );
@@ -456,11 +461,9 @@ export function formatAgentPrompt(
     (item) =>
       !acceptedIds.has(item.id) &&
       !reopenedIds.has(item.id) &&
-      item.status !== "accepted" &&
+      isOpenStatus(item.status) &&
       item.status !== "reopened" &&
-      item.roundCreated < roundNumber &&
-      item.status !== "addressed" &&
-      item.status !== "deferred",
+      item.roundCreated < roundNumber,
   );
 
   if (accepted.length > 0) {

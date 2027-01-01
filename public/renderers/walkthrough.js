@@ -3,6 +3,8 @@ import { esc } from "../markdown.js";
 export function renderWalkthrough(root, state, ctx) {
   if (!state) return;
   const { summary, deltaFromPrevious, roundNumber, annotations, resolutions } = state;
+  const readOnly = Boolean(ctx.isReadOnly);
+  const dis = readOnly ? " disabled" : "";
 
   let deltaHtml = "";
   if (deltaFromPrevious) {
@@ -38,43 +40,76 @@ export function renderWalkthrough(root, state, ctx) {
       ${summary.nextAction ? `<p style="margin:4px 0 0;font-size:13px;color:var(--muted)"><strong>Focus:</strong> ${esc(summary.nextAction)}</p>` : ""}
     </div>`;
 
-  const changesHtml =
-    summary.changes.length === 0
-      ? `<p class="empty">No change entries yet. Attach <code>--summary &lt;file.json|.md&gt;</code> or make git edits to populate the walkthrough.</p>`
-      : summary.changes
-          .map((ch) => {
-            const filesHtml = ch.files
-              .map(
-                (f) =>
-                  `<button type="button" class="chip" data-jump-file="${esc(f.path)}"><code>${esc(f.path)}${f.lines ? `:${esc(f.lines)}` : ""}</code></button>`,
-              )
-              .join("");
-            const verifyHtml = ch.verification
-              .map(
-                (v) =>
-                  `<span class="chip ${esc(v.status)}" title="${esc(v.ref ?? "")}">${esc(v.kind)}: ${esc(v.label)} (${esc(v.status)})</span>`,
-              )
-              .join("");
-            const composerHere =
-              ctx.activeComposer &&
-              ctx.activeComposer.surface === "walkthrough" &&
-              ctx.activeComposer.target === ch.id
-                ? ctx.renderComposer(ctx.activeComposer)
-                : "";
+  let changesHtml = "";
+  if (summary.source === "derived") {
+    const filePaths = [];
+    const seen = new Set();
+    for (const ch of summary.changes) {
+      for (const f of ch.files ?? []) {
+        if (!seen.has(f.path)) {
+          seen.add(f.path);
+          filePaths.push(f.path);
+        }
+      }
+    }
+    changesHtml =
+      filePaths.length === 0
+        ? `<p class="empty">No changed files yet. Attach <code>--summary &lt;file.json|.md&gt;</code> or make git edits to populate the walkthrough.</p>`
+        : `
+          <div class="change-card">
+            <div class="change-head">
+              <div class="change-title">Changed files (${filePaths.length})</div>
+              <span class="chip">No --summary attached</span>
+            </div>
+            <div class="chip-row">
+              ${filePaths
+                .map(
+                  (p) =>
+                    `<button type="button" class="chip" data-jump-file="${esc(p)}"><code>${esc(p)}</code></button>`,
+                )
+                .join("")}
+            </div>
+          </div>`;
+  } else {
+    changesHtml =
+      summary.changes.length === 0
+        ? `<p class="empty">No change entries yet. Attach <code>--summary &lt;file.json|.md&gt;</code> or make git edits to populate the walkthrough.</p>`
+        : summary.changes
+            .map((ch) => {
+              const filesHtml = ch.files
+                .map(
+                  (f) =>
+                    `<button type="button" class="chip" data-jump-file="${esc(f.path)}"><code>${esc(f.path)}${f.lines ? `:${esc(f.lines)}` : ""}</code></button>`,
+                )
+                .join("");
+              const verifyHtml = ch.verification
+                .map(
+                  (v) =>
+                    `<span class="chip ${esc(v.status)}" title="${esc(v.ref ?? "")}">${esc(v.kind)}: ${esc(v.label)} (${esc(v.status)})</span>`,
+                )
+                .join("");
+              const composerHere =
+                !readOnly &&
+                ctx.activeComposer &&
+                ctx.activeComposer.surface === "walkthrough" &&
+                ctx.activeComposer.target === ch.id
+                  ? ctx.renderComposer(ctx.activeComposer)
+                  : "";
 
-            return `
-              <article class="change-card" data-change-id="${esc(ch.id)}">
-                <div class="change-head">
-                  <div class="change-title">${esc(ch.title)}</div>
-                  <button type="button" class="ghost" data-walkthrough-comment="${esc(ch.id)}" data-walkthrough-label="${esc(ch.title)}">Comment</button>
-                </div>
-                ${ch.intent ? `<p class="change-intent">${esc(ch.intent)}</p>` : ""}
-                <div class="chip-row">${filesHtml}${verifyHtml}</div>
-                ${ch.uncertainty ? `<div class="uncertainty-box"><strong>Check carefully:</strong> ${esc(ch.uncertainty)}</div>` : ""}
-                ${composerHere}
-              </article>`;
-          })
-          .join("");
+              return `
+                <article class="change-card" data-change-id="${esc(ch.id)}">
+                  <div class="change-head">
+                    <div class="change-title">${esc(ch.title)}</div>
+                    <button type="button" class="ghost" data-walkthrough-comment="${esc(ch.id)}" data-walkthrough-label="${esc(ch.title)}"${dis}>Comment</button>
+                  </div>
+                  ${ch.intent ? `<p class="change-intent">${esc(ch.intent)}</p>` : ""}
+                  <div class="chip-row">${filesHtml}${verifyHtml}</div>
+                  ${ch.uncertainty ? `<div class="uncertainty-box"><strong>Check carefully:</strong> ${esc(ch.uncertainty)}</div>` : ""}
+                  ${composerHere}
+                </article>`;
+            })
+            .join("");
+  }
 
   const risksHtml =
     summary.risks.length > 0
@@ -111,12 +146,12 @@ export function renderWalkthrough(root, state, ctx) {
                   <div class="btn-row">
                     ${
                       !isAccepted
-                        ? `<button type="button" class="ghost" data-ann-status="accepted" data-ann-id="${esc(ann.id)}">Accept fix</button>`
+                        ? `<button type="button" class="ghost" data-ann-status="accepted" data-ann-id="${esc(ann.id)}"${dis}>Accept fix</button>`
                         : `<span class="chip accepted">Accepted</span>`
                     }
                     ${
                       !isReopened
-                        ? `<button type="button" class="ghost" data-ann-status="reopened" data-ann-id="${esc(ann.id)}">Re-open</button>`
+                        ? `<button type="button" class="ghost" data-ann-status="reopened" data-ann-id="${esc(ann.id)}"${dis}>Re-open</button>`
                         : `<span class="chip reopened">Re-opened</span>`
                     }
                   </div>

@@ -3,14 +3,13 @@ import type {
   DiffLine,
   ParseWarning,
   PlanQuestion,
+  PlanSegment,
   QuestionChoice,
   QuestionImage,
   QuestionKind,
 } from "./protocol.ts";
 
-export type PlanSegment =
-  | { type: "markdown"; content: string; startLine: number }
-  | { type: "question"; question: PlanQuestion };
+export type { PlanSegment };
 
 export interface ParsedPlan {
   questions: PlanQuestion[];
@@ -49,6 +48,7 @@ export function parsePlan(markdown: string): ParsedPlan {
   let counter = 0;
   let mdBuffer: string[] = [];
   let mdStartLine = 1;
+  let activeFence: { char: "`" | "~"; len: number } | null = null;
 
   const flushMarkdown = () => {
     const content = mdBuffer.join("\n");
@@ -59,11 +59,35 @@ export function parsePlan(markdown: string): ParsedPlan {
   };
 
   while (i < lines.length) {
-    const trimmed = lines[i].trim();
+    const rawLine = lines[i];
+    const fenceMatch = rawLine.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const char = marker[0] as "`" | "~";
+      const rest = fenceMatch[2] ?? "";
+      if (!activeFence) {
+        activeFence = { char, len: marker.length };
+      } else if (char === activeFence.char && marker.length >= activeFence.len && !rest.trim()) {
+        activeFence = null;
+      }
+      if (mdBuffer.length === 0) mdStartLine = i + 1;
+      mdBuffer.push(rawLine);
+      i += 1;
+      continue;
+    }
+
+    if (activeFence) {
+      if (mdBuffer.length === 0) mdStartLine = i + 1;
+      mdBuffer.push(rawLine);
+      i += 1;
+      continue;
+    }
+
+    const trimmed = rawLine.trim();
     const headerKind = parseQuestionHeaderKind(trimmed);
     if (!headerKind) {
       if (mdBuffer.length === 0) mdStartLine = i + 1;
-      mdBuffer.push(lines[i]);
+      mdBuffer.push(rawLine);
       i += 1;
       continue;
     }

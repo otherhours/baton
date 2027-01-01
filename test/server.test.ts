@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { ReviewDecision, ReviewSessionSnapshot } from "../src/protocol.ts";
+import { computeRoundFileDeltaPreviews, computeRoundFileDeltas, resolveDefaultBaseRef } from "../src/git.ts";
+import { parseUnifiedDiff } from "../src/parsePlan.ts";
+import { formatAgentPrompt, isOpenStatus, type ReviewDecision, type ReviewSessionSnapshot } from "../src/protocol.ts";
 import { startReviewServer } from "../src/server.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -169,10 +172,33 @@ describe("baton server v2", () => {
       assert.equal(snap2.deltaFromPrevious.fromRound, 1);
       assert.equal(snap2.deltaFromPrevious.resolvedCount, 1);
       assert.equal(snap2.deltaFromPrevious.disputedCount, 1);
-      assert.equal(
-        snap2.deltaFromPrevious.filesChangedSinceLastRound.find((f) => f.path === "app.ts")?.status,
-        "modified",
-      );
+      const appDelta = snap2.deltaFromPrevious.filesChangedSinceLastRound.find((f) => f.path === "app.ts");
+      assert.equal(appDelta?.status, "modified");
+      assert.equal("patchDelta" in (appDelta ?? {}), false);
+
+      // Disputed status is consistently non-open across list, submit, and prompt
+      assert.equal(isOpenStatus("disputed"), false);
+      const sessionsResp = (await (await fetch(`${base}/api/sessions`)).json()) as {
+        sessions: Array<{ sessionId: string; openAnnotationCount: number }>;
+      };
+      const repoASummary = sessionsResp.sessions.find((s) => s.sessionId === "repo-a");
+      assert.equal(repoASummary?.openAnnotationCount, 0);
+
+      const disputedPrompt = formatAgentPrompt("annotated", [
+        {
+          id: "d1",
+          roundCreated: 1,
+          surface: "diff",
+          target: "app.ts",
+          anchor: "line 1",
+          comment: "disputed note",
+          source: "webview",
+          status: "disputed",
+          createdAt: "",
+          updatedAt: "",
+        },
+      ], [], [], undefined, { roundNumber: 2 });
+      assert.doesNotMatch(disputedPrompt, /Open carried-over annotations/);
 
       // Human accepts ann1 and re-opens ann2
       await fetch(`${base}/api/sessions/repo-a/annotations/${ann1.id}`, {
@@ -199,6 +225,35 @@ describe("baton server v2", () => {
       assert.match(decision2.agentPrompt, /## Accepted fixes/);
       assert.match(decision2.agentPrompt, /## Re-opened items/);
 
+      // Round 3 must NOT repeat Round 2's accepted fix
+      const snap3 = (await (
+        await fetch(`${base}/api/sessions/repo-a/rounds`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({}),
+        })
+      ).json()) as ReviewSessionSnapshot;
+      assert.equal(snap3.roundNumber, 3);
+      const decision3 = (await (
+        await fetch(`${base}/api/sessions/repo-a/submit`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ decision: "annotated" }),
+        })
+      ).json()) as ReviewDecision;
+      assert.deepEqual(decision3.acceptedAnnotationIds, []);
+      assert.doesNotMatch(decision3.agentPrompt, /## Accepted fixes/);
+
+      // Reset removes rounds directory and resets roundNumber to 1
+      const resetSnap = (await (
+        await fetch(`${base}/api/sessions/repo-a/reset`, {
+          method: "POST",
+          headers: authHeaders,
+        })
+      ).json()) as ReviewSessionSnapshot;
+      assert.equal(resetSnap.roundNumber, 1);
+      assert.equal(resetSnap.rounds.length, 1);
+
       // Check CLI --help and traversal rejection
       const help = spawnSync(process.execPath, [join(rootDir, "baton.ts"), "--help"], {
         encoding: "utf8",
@@ -224,6 +279,209 @@ describe("baton server v2", () => {
       rmSync(dataDir, { recursive: true, force: true });
       rmSync(repoA, { recursive: true, force: true });
       rmSync(repoB, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves state across restart when R2 omits flags, keeps round-1.patch immutable on GET, serves historical snapshots, 404s unknown sessions, and allows appUrl Origin", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "baton-persist-"));
+    const repo = makeTempGitRepo("baton-repo-persist-");
+    writeFileSync(join(repo, "plan.md"), "# Plan\n\n:::question\nShip?\n- [ ] Yes\n- [ ] No\n:::\n");
+    writeFileSync(join(repo, "before.svg"), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+    writeFileSync(join(repo, "app.ts"), "export const color = 'green';\n");
+
+    let running = await startReviewServer({
+      port: 0,
+      dataDir,
+      repoRoot: repo,
+      sessionId: "persist-test",
+      once: true,
+    });
+
+    try {
+      let base = `http://127.0.0.1:${running.port}`;
+      let authHeaders = {
+        "content-type": "application/json",
+        "x-baton-token": running.token,
+      };
+
+      // Unknown session GET returns 404 and does not create a session directory
+      assert.equal((await fetch(`${base}/api/sessions/typo-missing`)).status, 404);
+      assert.equal(existsSync(join(dataDir, "sessions", "typo-missing")), false);
+
+      // Launch Round 1 with plan, summary, before asset, live appUrl, liveMode
+      const r1 = (await (
+        await fetch(`${base}/api/sessions/persist-test/rounds`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            repoRoot: repo,
+            planPath: "plan.md",
+            beforePath: "before.svg",
+            appUrl: "http://localhost:3000",
+            liveMode: "snippet",
+            summary: { headline: "R1 summary", changes: [{ id: "C1", title: "Green", intent: "UI", files: ["app.ts"] }] },
+          }),
+        })
+      ).json()) as ReviewSessionSnapshot;
+      assert.equal(r1.roundNumber, 1);
+      assert.equal(r1.planSegments.length, 2);
+      assert.equal(r1.summary.source, "agent");
+      assert.equal(r1.visual?.liveMode, "snippet");
+      assert.ok(r1.visual?.beforeUrl);
+
+      // Snippet Fallback CORS allows appUrl Origin (200/204/201)
+      const optRes = await fetch(`${base}/api/sessions/persist-test/annotations`, {
+        method: "OPTIONS",
+        headers: {
+          origin: "http://localhost:3000",
+          "access-control-request-method": "POST",
+        },
+      });
+      assert.equal(optRes.status, 204);
+      assert.equal(optRes.headers.get("access-control-allow-origin"), "http://localhost:3000");
+
+      const annRes = await fetch(`${base}/api/sessions/persist-test/annotations`, {
+        method: "POST",
+        headers: { ...authHeaders, origin: "http://localhost:3000" },
+        body: JSON.stringify({
+          surface: "dom",
+          target: "/",
+          anchor: "btn",
+          comment: "Fix contrast",
+        }),
+      });
+      assert.equal(annRes.status, 201);
+      const ann = (await annRes.json()) as { id: string };
+
+      const getWithOrigin = await fetch(`${base}/api/sessions/persist-test`, {
+        headers: { origin: "http://localhost:3000" },
+      });
+      assert.equal(getWithOrigin.status, 200);
+
+      // Submit Round 1 and record round-1.patch hash
+      await fetch(`${base}/api/sessions/persist-test/submit`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ decision: "annotated" }),
+      });
+      const patchPath = join(dataDir, "sessions", "persist-test", "rounds", "round-1.patch");
+      const r1Hash = createHash("sha256").update(readFileSync(patchPath)).digest("hex");
+
+      // Edit repo after R1 submit, then hit GET (must NOT overwrite round-1.patch)
+      writeFileSync(join(repo, "app.ts"), "export const color = 'purple';\n");
+      await fetch(`${base}/api/sessions/persist-test`);
+      const afterGetHash = createHash("sha256").update(readFileSync(patchPath)).digest("hex");
+      assert.equal(afterGetHash, r1Hash);
+
+      // Restart daemon and launch Round 2 omitting plan/summary/before/appUrl/liveMode
+      await running.close();
+      running = await startReviewServer({
+        port: 0,
+        dataDir,
+        repoRoot: repo,
+        sessionId: "persist-test",
+        once: true,
+      });
+      base = `http://127.0.0.1:${running.port}`;
+      authHeaders = {
+        "content-type": "application/json",
+        "x-baton-token": running.token,
+      };
+
+      const r2 = (await (
+        await fetch(`${base}/api/sessions/persist-test/rounds`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            repoRoot: repo,
+            resolutions: [{ annotationId: ann.id, verdict: "fixed", explanation: "Darkened." }],
+          }),
+        })
+      ).json()) as ReviewSessionSnapshot;
+
+      assert.equal(r2.roundNumber, 2);
+      assert.equal(r2.planPath, "plan.md");
+      assert.equal(r2.summary.source, "agent");
+      assert.equal(r2.summary.headline, "R1 summary");
+      assert.equal(r2.visual?.appUrl, "http://localhost:3000");
+      assert.equal(r2.visual?.liveMode, "snippet");
+      assert.ok(r2.visual?.beforeUrl);
+      assert.equal(r2.deltaFromPrevious?.filesChangedSinceLastRound.find((f) => f.path === "app.ts")?.status, "modified");
+
+      // Historical ?round=1 returns R1's saved patch + isHistorical: true and filters resolutions
+      const hist = (await (await fetch(`${base}/api/sessions/persist-test?round=1`)).json()) as ReviewSessionSnapshot;
+      assert.equal(hist.isHistorical, true);
+      assert.equal(hist.roundNumber, 1);
+      assert.match(JSON.stringify(hist.diffFiles), /green/);
+      assert.doesNotMatch(JSON.stringify(hist.diffFiles), /purple/);
+      assert.equal(Object.keys(hist.resolutions).length, 0);
+
+      // GET /rounds/2 exposes deltaPreviews without double --/++ prefix
+      const round2Detail = (await (await fetch(`${base}/api/sessions/persist-test/rounds/2`)).json()) as {
+        deltaPreviews: Array<{ path: string; patchDelta: string }>;
+      };
+      const preview = round2Detail.deltaPreviews.find((d) => d.path === "app.ts")?.patchDelta ?? "";
+      assert.doesNotMatch(preview, /(^|\n)(--|\+\+)/);
+      assert.match(preview, /removed: \+export const color = 'green';/);
+      assert.match(preview, /added: \+export const color = 'purple';/);
+    } finally {
+      await running.close();
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("prefers origin/main when HEAD is on main and ignores hunk header/context shifts in round deltas", async () => {
+    const bare = mkdtempSync(join(tmpdir(), "baton-origin-"));
+    const repo = makeTempGitRepo("baton-main-");
+    try {
+      execFileSync("git", ["init", "--bare", bare]);
+      execFileSync("git", ["remote", "add", "origin", bare], { cwd: repo });
+      execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repo });
+      writeFileSync(join(repo, "app.ts"), "export const color = 'amber';\n");
+      execFileSync("git", ["add", "."], { cwd: repo });
+      execFileSync("git", ["commit", "-m", "unpushed-1"], { cwd: repo });
+      writeFileSync(join(repo, "extra.ts"), "export const extra = 1;\n");
+      execFileSync("git", ["add", "."], { cwd: repo });
+      execFileSync("git", ["commit", "-m", "unpushed-2"], { cwd: repo });
+
+      const baseRef = await resolveDefaultBaseRef(repo);
+      assert.equal(baseRef, "origin/main");
+
+      // Hunk header / context shift with identical +/- lines => unchanged
+      const patch1 = [
+        "diff --git a/app.ts b/app.ts",
+        "@@ -1,3 +1,3 @@",
+        " ctx1",
+        "-old",
+        "+new",
+        " ctx2",
+      ].join("\n");
+      const patch2 = [
+        "diff --git a/app.ts b/app.ts",
+        "@@ -10,3 +10,3 @@",
+        " shifted-ctx1",
+        "-old",
+        "+new",
+        " shifted-ctx2",
+      ].join("\n");
+      const deltas = computeRoundFileDeltas(patch1, parseUnifiedDiff(patch2));
+      assert.equal(deltas[0].status, "unchanged");
+
+      const patch3 = [
+        "diff --git a/app.ts b/app.ts",
+        "@@ -10,3 +10,3 @@",
+        " shifted-ctx1",
+        "-old",
+        "+newer",
+        " shifted-ctx2",
+      ].join("\n");
+      const previews = computeRoundFileDeltaPreviews(patch1, parseUnifiedDiff(patch3));
+      assert.equal(previews[0].status, "modified");
+      assert.doesNotMatch(previews[0].patchDelta, /(^|\n)(--|\+\+)/);
+    } finally {
+      rmSync(bare, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 });
