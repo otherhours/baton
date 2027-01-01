@@ -1,3 +1,7 @@
+const ASCII_PUNCT_RE = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
+const UNICODE_PUNCT_RE = /[\p{P}\p{S}]/u;
+const WHITESPACE_RE = /\s/;
+
 export function esc(value) {
   return String(value ?? "")
     .replace(/&/g, "&amp;")
@@ -10,12 +14,14 @@ export function esc(value) {
 function safeHref(raw, sessionId) {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) return "";
+  // Block ASCII control characters to prevent java\tscript: / java\nscript: bypasses.
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return "";
   if (/^(https?:|mailto:)/i.test(trimmed)) return trimmed;
   if (trimmed.startsWith("#") || trimmed.startsWith("./") || trimmed.startsWith("../")) {
     return trimmed;
   }
-  if (/^[a-zA-Z]+:/.test(trimmed)) {
-    // Block javascript:, data:, vbscript:, etc.
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    // Block javascript:, data:, vbscript:, file:, and unknown schemes.
     return "";
   }
   if (sessionId && /\.(png|jpe?g|svg|webp|gif)$/i.test(trimmed)) {
@@ -24,37 +30,372 @@ function safeHref(raw, sessionId) {
   return trimmed;
 }
 
+function findClosingBackticks(input, from, tickLen) {
+  let i = from;
+  while (i < input.length) {
+    if (input[i] === "`") {
+      let end = i;
+      while (end < input.length && input[end] === "`") end += 1;
+      if (end - i === tickLen) return i;
+      i = end;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findClosingBracket(input, openIdx) {
+  let depth = 0;
+  let i = openIdx;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === "\\" && i + 1 < input.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let end = i;
+      while (end < input.length && input[end] === "`") end += 1;
+      const close = findClosingBackticks(input, end, end - i);
+      i = close === -1 ? end : close + (end - i);
+      continue;
+    }
+    if (ch === "[") {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) return i;
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function scanLinkDestination(input, openParenIdx) {
+  let depth = 0;
+  let url = "";
+  let i = openParenIdx + 1;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === "\\" && i + 1 < input.length && "()\\".includes(input[i + 1])) {
+      url += input[i + 1];
+      i += 2;
+      continue;
+    }
+    if (WHITESPACE_RE.test(ch)) return null;
+    if (ch === "(") {
+      depth += 1;
+      url += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth === 0) {
+        return url ? { url, nextIndex: i + 1 } : null;
+      }
+      depth -= 1;
+      url += ch;
+      i += 1;
+      continue;
+    }
+    url += ch;
+    i += 1;
+  }
+  return null;
+}
+
+function computeDelimiterFlags(marker, before, after) {
+  const beforeIsSpace = before === "" || WHITESPACE_RE.test(before);
+  const afterIsSpace = after === "" || WHITESPACE_RE.test(after);
+  const beforeIsPunct = before !== "" && UNICODE_PUNCT_RE.test(before);
+  const afterIsPunct = after !== "" && UNICODE_PUNCT_RE.test(after);
+  const leftFlanking = !afterIsSpace && (!afterIsPunct || beforeIsSpace || beforeIsPunct);
+  const rightFlanking = !beforeIsSpace && (!beforeIsPunct || afterIsSpace || afterIsPunct);
+
+  if (marker === "*") {
+    return { canOpen: leftFlanking, canClose: rightFlanking };
+  }
+  return {
+    canOpen: leftFlanking && (!rightFlanking || beforeIsPunct),
+    canClose: rightFlanking && (!leftFlanking || afterIsPunct),
+  };
+}
+
+function applyEmphasis(delims) {
+  // CommonMark-style delimiter stack so nested/mixed emphasis stays well-formed.
+  const openersBottom = {
+    "*": [0, 0, 0],
+    _: [0, 0, 0],
+  };
+
+  let closerIdx = 0;
+  while (closerIdx < delims.length) {
+    const closer = delims[closerIdx];
+    if (!closer.active || !closer.canClose || closer.count === 0) {
+      closerIdx += 1;
+      continue;
+    }
+
+    const bottomKey = closer.origCount % 3;
+    const minIdx = openersBottom[closer.marker][bottomKey];
+    let openerIdx = -1;
+
+    for (let j = closerIdx - 1; j >= minIdx; j -= 1) {
+      const candidate = delims[j];
+      if (!candidate.active || !candidate.canOpen || candidate.count === 0) continue;
+      if (candidate.marker !== closer.marker) continue;
+      // Rule of 3: avoid mis-nesting runs that can both open and close.
+      if (
+        (candidate.canOpen && candidate.canClose || closer.canOpen && closer.canClose) &&
+        (candidate.origCount + closer.origCount) % 3 === 0 &&
+        (candidate.origCount % 3 !== 0 || closer.origCount % 3 !== 0)
+      ) {
+        continue;
+      }
+      openerIdx = j;
+      break;
+    }
+
+    if (openerIdx === -1) {
+      openersBottom[closer.marker][bottomKey] = closerIdx;
+      if (!closer.canOpen) closer.active = false;
+      closerIdx += 1;
+      continue;
+    }
+
+    const opener = delims[openerIdx];
+    const use = opener.count >= 2 && closer.count >= 2 ? 2 : 1;
+    const openTag = use === 2 ? "<strong>" : "<em>";
+    const closeTag = use === 2 ? "</strong>" : "</em>";
+
+    opener.count -= use;
+    closer.count -= use;
+    opener.openTags.unshift(openTag);
+    closer.closeTags.push(closeTag);
+
+    // Deactivate inner unmatched delimiters so emitted tags never cross/overlap.
+    for (let k = openerIdx + 1; k < closerIdx; k += 1) {
+      delims[k].active = false;
+    }
+
+    if (opener.count === 0) opener.active = false;
+    if (closer.count === 0) {
+      closer.active = false;
+      closerIdx += 1;
+    }
+  }
+}
+
 export function inlineMd(text, sessionId) {
-  // Extract inline code spans first so markers inside backticks stay literal.
-  const codes = [];
-  let s = String(text ?? "").replace(/`([^`]+)`/g, (_m, code) => {
-    const idx = codes.push(`<code>${esc(code)}</code>`) - 1;
-    return `\u0000CODE${idx}\u0000`;
-  });
+  const input = String(text ?? "");
+  const tokens = [];
+  const delims = [];
 
-  s = esc(s);
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i];
 
-  // Images
-  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt, src) => {
-    const resolved = safeHref(src, sessionId);
-    if (!resolved) return esc(alt);
-    return `<img src="${esc(resolved)}" alt="${esc(alt)}" loading="lazy" />`;
-  });
+    // Backslash escape for ASCII punctuation.
+    if (ch === "\\" && i + 1 < input.length && ASCII_PUNCT_RE.test(input[i + 1])) {
+      tokens.push({ type: "text", value: input[i + 1] });
+      i += 2;
+      continue;
+    }
 
-  // Links
-  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, href) => {
-    const safe = safeHref(href, sessionId);
-    if (!safe) return label;
-    const ext = /^https?:/i.test(safe) ? ' target="_blank" rel="noreferrer"' : "";
-    return `<a href="${esc(safe)}"${ext}>${label}</a>`;
-  });
+    // Inline code spans (single or multi-backtick runs stay literal).
+    if (ch === "`") {
+      let end = i;
+      while (end < input.length && input[end] === "`") end += 1;
+      const tickLen = end - i;
+      const close = findClosingBackticks(input, end, tickLen);
+      if (close !== -1) {
+        let code = input.slice(end, close);
+        // CommonMark: strip one matching leading and trailing space when not all spaces.
+        if (code.length >= 2 && code.startsWith(" ") && code.endsWith(" ") && code.trim().length > 0) {
+          code = code.slice(1, -1);
+        }
+        tokens.push({ type: "html", value: `<code>${esc(code)}</code>` });
+        i = close + tickLen;
+        continue;
+      }
+      tokens.push({ type: "text", value: input.slice(i, end) });
+      i = end;
+      continue;
+    }
 
-  s = s
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^*])\*([^*]+)\*(?!\*)/g, "$1<em>$2</em>");
+    // Images: ![alt](src)
+    if (ch === "!" && input[i + 1] === "[") {
+      const closeBracket = findClosingBracket(input, i + 1);
+      if (closeBracket !== -1 && input[closeBracket + 1] === "(") {
+        const dest = scanLinkDestination(input, closeBracket + 1);
+        if (dest) {
+          const alt = input.slice(i + 2, closeBracket);
+          const resolved = safeHref(dest.url, sessionId);
+          if (!resolved) {
+            tokens.push({ type: "text", value: alt });
+          } else {
+            tokens.push({
+              type: "html",
+              value: `<img src="${esc(resolved)}" alt="${esc(alt)}" loading="lazy" />`,
+            });
+          }
+          i = dest.nextIndex;
+          continue;
+        }
+      }
+      tokens.push({ type: "text", value: "!" });
+      i += 1;
+      continue;
+    }
 
-  s = s.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codes[Number(i)] ?? "");
-  return s;
+    // Links: [label](href)
+    if (ch === "[") {
+      const closeBracket = findClosingBracket(input, i);
+      if (closeBracket !== -1 && input[closeBracket + 1] === "(") {
+        const dest = scanLinkDestination(input, closeBracket + 1);
+        if (dest) {
+          const label = input.slice(i + 1, closeBracket);
+          const labelHtml = inlineMd(label, sessionId);
+          const safe = safeHref(dest.url, sessionId);
+          if (!safe) {
+            tokens.push({ type: "html", value: labelHtml });
+          } else {
+            const ext = /^https?:/i.test(safe) ? ' target="_blank" rel="noreferrer"' : "";
+            tokens.push({
+              type: "html",
+              value: `<a href="${esc(safe)}"${ext}>${labelHtml}</a>`,
+            });
+          }
+          i = dest.nextIndex;
+          continue;
+        }
+      }
+      tokens.push({ type: "text", value: "[" });
+      i += 1;
+      continue;
+    }
+
+    // Emphasis delimiter runs (* or _).
+    if (ch === "*" || ch === "_") {
+      let end = i;
+      while (end < input.length && input[end] === ch) end += 1;
+      const before = i > 0 ? input[i - 1] : "";
+      const after = end < input.length ? input[end] : "";
+      const flags = computeDelimiterFlags(ch, before, after);
+      const count = end - i;
+      const token = {
+        type: "delim",
+        marker: ch,
+        count,
+        origCount: count,
+        canOpen: flags.canOpen,
+        canClose: flags.canClose,
+        active: true,
+        openTags: [],
+        closeTags: [],
+      };
+      tokens.push(token);
+      delims.push(token);
+      i = end;
+      continue;
+    }
+
+    tokens.push({ type: "text", value: ch });
+    i += 1;
+  }
+
+  applyEmphasis(delims);
+
+  let html = "";
+  for (const tok of tokens) {
+    if (tok.type === "html") {
+      html += tok.value;
+    } else if (tok.type === "delim") {
+      const rem = tok.count > 0 ? esc(tok.marker.repeat(tok.count)) : "";
+      html += tok.closeTags.join("") + rem + tok.openTags.join("");
+    } else {
+      html += esc(tok.value);
+    }
+  }
+  return html;
+}
+
+function splitTableRow(line) {
+  if (!line.startsWith("|")) return null;
+  // Trailing pipe must be unescaped (even number of preceding backslashes).
+  let bs = 0;
+  for (let j = line.length - 2; j >= 0 && line[j] === "\\"; j -= 1) bs += 1;
+  if (!line.endsWith("|") || bs % 2 === 1) return null;
+
+  const cells = [];
+  let current = "";
+  let i = 1;
+  const limit = line.length - 1;
+
+  while (i < limit) {
+    const ch = line[i];
+
+    // Keep pipes inside inline code spans in the same cell (and unescape \| per GFM).
+    if (ch === "`") {
+      let end = i;
+      while (end < limit && line[end] === "`") end += 1;
+      const tickLen = end - i;
+      const close = findClosingBackticks(line, end, tickLen);
+      if (close !== -1 && close < limit) {
+        current += line.slice(i, end);
+        for (let k = end; k < close; k += 1) {
+          if (line[k] === "\\" && line[k + 1] === "|") {
+            current += "|";
+            k += 1;
+          } else {
+            current += line[k];
+          }
+        }
+        current += line.slice(close, close + tickLen);
+        i = close + tickLen;
+        continue;
+      }
+      current += line.slice(i, end);
+      i = end;
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < limit) {
+      if (line[i + 1] === "|") {
+        current += "|";
+        i += 2;
+        continue;
+      }
+      if (line[i + 1] === "\\") {
+        current += "\\\\";
+        i += 2;
+        continue;
+      }
+    }
+
+    if (ch === "|") {
+      cells.push(current.trim());
+      current = "";
+      i += 1;
+      continue;
+    }
+
+    current += ch;
+    i += 1;
+  }
+
+  cells.push(current.trim());
+  return cells;
+}
+
+function isTableDelimiterRow(cells) {
+  return cells.length > 0 && cells.every((c) => /^:?-{1,}:?$/.test(c));
 }
 
 export function renderMarkdown(markdown, options = {}) {
@@ -71,6 +412,7 @@ export function renderMarkdown(markdown, options = {}) {
   const out = [];
   let inCode = false;
   let codeFence = "";
+  let codeFenceLen = 0;
   let codeLang = "";
   let codeBuf = [];
   let listType = null; // "ul" | "ol"
@@ -116,11 +458,16 @@ export function renderMarkdown(markdown, options = {}) {
       closeBlocks();
       inCode = true;
       codeFence = fenceMatch[1][0];
+      codeFenceLen = fenceMatch[1].length;
       codeLang = fenceMatch[2].trim();
       codeBuf = [];
       continue;
     }
-    if (inCode && trimmed.startsWith(codeFence.repeat(3))) {
+    if (
+      inCode &&
+      trimmed.startsWith(codeFence.repeat(codeFenceLen)) &&
+      trimmed.slice(codeFenceLen).replace(new RegExp(`^\\${codeFence}*`), "").trim() === ""
+    ) {
       const cls = codeLang ? ` class="language-${esc(codeLang)}"` : "";
       const codeHtml = `<pre><code${cls}>${esc(codeBuf.join("\n"))}</code></pre>`;
       if (codeLang.toLowerCase() === "mermaid") {
@@ -130,6 +477,7 @@ export function renderMarkdown(markdown, options = {}) {
       }
       inCode = false;
       codeFence = "";
+      codeFenceLen = 0;
       codeLang = "";
       continue;
     }
@@ -177,18 +525,23 @@ export function renderMarkdown(markdown, options = {}) {
       continue;
     }
 
-    if (line.startsWith("|") && line.endsWith("|")) {
-      if (/^\|[\s-:|]+\|$/.test(line)) continue;
-      if (listType) { out.push(`</${listType}>`); listType = null; }
-      flushQuote();
-      const cells = line.split("|").slice(1, -1).map((c) => inlineMd(c.trim(), sessionId));
-      if (!inTable) {
-        out.push(`<div class="table-wrap"><table><thead><tr>${cells.map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`);
-        inTable = true;
+    const tableCells = splitTableRow(line);
+    if (tableCells) {
+      if (inTable && isTableDelimiterRow(tableCells)) continue;
+      if (!inTable && isTableDelimiterRow(tableCells)) {
+        // Standalone delimiter row without header stays literal paragraph.
       } else {
-        out.push(`<tr>${cells.map((c) => `<td>${c}</td>`).join("")}</tr>`);
+        if (listType) { out.push(`</${listType}>`); listType = null; }
+        flushQuote();
+        const rendered = tableCells.map((c) => inlineMd(c, sessionId));
+        if (!inTable) {
+          out.push(`<div class="table-wrap"><table><thead><tr>${rendered.map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`);
+          inTable = true;
+        } else {
+          out.push(`<tr>${rendered.map((c) => `<td>${c}</td>`).join("")}</tr>`);
+        }
+        continue;
       }
-      continue;
     }
 
     const indentSpaces = (raw.match(/^(\s*)/)?.[1] ?? "").replace(/\t/g, "  ").length;

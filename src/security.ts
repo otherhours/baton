@@ -221,21 +221,52 @@ export function removeRuntimeFileIfOwned(dataDir: string, port: number, pid: num
   }
 }
 
-const SENSITIVE_TAG_RE = /<input[^>]*type=["']?(?:password|hidden)["']?[^>]*>/i;
-const SENSITIVE_INPUT_VALUE_RE = /\bvalue=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
-const SENSITIVE_NAMED_ATTR_RE =
-  /\b(data-(?:secret|token|api-?key|auth|credential)|secret|token|api-?key)=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
-const SCRIPT_BLOCK_RE = /<script[\s\S]*?<\/script>/gi;
-const INLINE_HANDLER_RE = /\son[a-z]+=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
+const SCRIPT_BLOCK_RE = /<script\b[\s\S]*?<\/script\s*>/gi;
+const OPEN_TAG_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)(\/?>)/g;
+const TAG_ATTR_RE =
+  /([\s/]+)([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+const SENSITIVE_NAMED_ATTR_NAME_RE =
+  /^(?:data-(?:secret|token|api-?key|auth|credential)|secret|token|api-?key)$/i;
+const INLINE_HANDLER_NAME_RE = /^on[a-z]+$/i;
+const SENSITIVE_INPUT_TYPES = new Set(["password", "hidden"]);
+
+function sanitizeOpenTag(_match: string, tagName: string, attrs: string, close: string): string {
+  const isInput = tagName.toLowerCase() === "input";
+  let isSensitiveInput = false;
+
+  if (isInput) {
+    TAG_ATTR_RE.lastIndex = 0;
+    let attrMatch: RegExpExecArray | null;
+    while ((attrMatch = TAG_ATTR_RE.exec(attrs)) !== null) {
+      if (attrMatch[2].toLowerCase() === "type") {
+        const typeVal = (attrMatch[3] ?? attrMatch[4] ?? attrMatch[5] ?? "").trim().toLowerCase();
+        if (SENSITIVE_INPUT_TYPES.has(typeVal)) {
+          isSensitiveInput = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const cleanAttrs = attrs.replace(
+    TAG_ATTR_RE,
+    (full, sep: string, name: string, dq?: string, sq?: string, uq?: string) => {
+      const hasValue = dq !== undefined || sq !== undefined || uq !== undefined;
+      if (!hasValue) return full;
+      if (INLINE_HANDLER_NAME_RE.test(name)) return "";
+      if (SENSITIVE_NAMED_ATTR_NAME_RE.test(name)) return `${sep}${name}="[redacted]"`;
+      if (isSensitiveInput && name.toLowerCase() === "value") return `${sep}${name}="[redacted]"`;
+      return full;
+    },
+  );
+
+  return `<${tagName}${cleanAttrs}${close}`;
+}
 
 export function sanitizeElementHtml(raw: string): string {
-  let clean = raw
+  const clean = raw
     .replace(SCRIPT_BLOCK_RE, "")
-    .replace(INLINE_HANDLER_RE, "")
-    .replace(SENSITIVE_NAMED_ATTR_RE, '$1="[redacted]"');
-  if (SENSITIVE_TAG_RE.test(clean)) {
-    clean = clean.replace(SENSITIVE_INPUT_VALUE_RE, 'value="[redacted]"');
-  }
+    .replace(OPEN_TAG_RE, sanitizeOpenTag);
   return clean.slice(0, 400);
 }
 
