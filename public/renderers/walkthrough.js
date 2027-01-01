@@ -20,7 +20,7 @@ export function renderWalkthrough(root, state, ctx) {
           ${deltaFromPrevious.reopenedCount} re-opened ·
           ${changedFiles.length} file${changedFiles.length === 1 ? "" : "s"} changed
         </div>
-        <button type="button" class="ghost" data-show-round-diff="1">View Round Delta in Diff</button>
+        <button type="button" class="ghost active" data-show-round-diff="1">View Round Delta in Diff</button>
       </div>`;
   }
 
@@ -28,6 +28,25 @@ export function renderWalkthrough(root, state, ctx) {
     summary.source === "agent"
       ? `<span class="chip accepted">Agent walkthrough</span>`
       : `<span class="chip">Derived from git diff</span>`;
+
+  const quickJumps = [];
+  if (state.visual) {
+    quickJumps.push(
+      `<button type="button" class="quick-jump-btn" data-tab="visual">${state.visual.appUrl ? "Inspect Live App →" : "Review Visual →"}</button>`,
+    );
+  }
+  const qCount = (state.planSegments ?? []).filter((s) => s.type === "question").length;
+  if (state.planPath && state.planMarkdown?.trim()) {
+    quickJumps.push(
+      `<button type="button" class="quick-jump-btn" data-tab="plan">Plan &amp; Questions${qCount > 0 ? ` (${qCount})` : ""} →</button>`,
+    );
+  }
+  const diffCount = (state.diffFiles ?? []).length;
+  if (diffCount > 0) {
+    quickJumps.push(
+      `<button type="button" class="quick-jump-btn" data-tab="diff">Diff Preview (${diffCount}) →</button>`,
+    );
+  }
 
   const headlineHtml = `
     <div class="headline-card">
@@ -37,7 +56,8 @@ export function renderWalkthrough(root, state, ctx) {
         ${state.resolvedBaseRef ? `<span class="pill">Base: <code>${esc(state.resolvedBaseRef)}</code></span>` : ""}
       </div>
       <h1>${esc(summary.headline)}</h1>
-      ${summary.nextAction ? `<p style="margin:4px 0 0;font-size:13px;color:var(--muted)"><strong>Focus:</strong> ${esc(summary.nextAction)}</p>` : ""}
+      ${summary.nextAction ? `<p class="headline-focus"><strong>Focus:</strong> ${esc(summary.nextAction)}</p>` : ""}
+      ${quickJumps.length > 0 ? `<div class="quick-jumps">${quickJumps.join("")}</div>` : ""}
     </div>`;
 
   let changesHtml = "";
@@ -101,7 +121,7 @@ export function renderWalkthrough(root, state, ctx) {
                   </div>
                   ${ch.intent ? `<p class="change-intent">${esc(ch.intent)}</p>` : ""}
                   <div class="chip-row">${filesHtml}${verifyHtml}</div>
-                  ${ch.uncertainty ? `<div class="uncertainty-box"><strong>Check carefully:</strong> ${esc(ch.uncertainty)}</div>` : ""}
+                  ${ch.uncertainty ? `<div class="uncertainty-box"><span><strong>Check carefully:</strong> ${esc(ch.uncertainty)}</span></div>` : ""}
                   ${composerHere}
                 </article>`;
             })
@@ -123,9 +143,18 @@ export function renderWalkthrough(root, state, ctx) {
   let resolutionsHtml = "";
   if (resolutionList.length > 0) {
     const annById = new Map(annotations.map((a) => [a.id, a]));
+    const unacceptedFixed = !readOnly
+      ? resolutionList.filter((r) => {
+          const a = annById.get(r.annotationId);
+          return r.verdict === "fixed" && a && a.status !== "accepted";
+        })
+      : [];
     resolutionsHtml = `
-      <div style="margin-top:16px">
-        <h2 style="font-size:15px;margin:0 0 8px">Agent responses to prior feedback</h2>
+      <div style="margin-top:20px">
+        <div class="change-head" style="align-items:center;margin-bottom:10px">
+          <h2 class="section-heading" style="margin:0">Agent responses to prior feedback</h2>
+          ${unacceptedFixed.length > 1 ? `<button type="button" class="ghost active" data-accept-all-fixed="1">Accept all fixed (${unacceptedFixed.length})</button>` : ""}
+        </div>
         ${resolutionList
           .map((res) => {
             const ann = annById.get(res.annotationId);

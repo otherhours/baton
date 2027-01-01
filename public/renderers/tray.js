@@ -31,11 +31,41 @@ export function filterAnnotations(annotations, trayFilter) {
   });
 }
 
+function renderEmptyChecklist(state) {
+  const rows = [];
+  const questions = (state.planSegments ?? []).filter((s) => s.type === "question" && s.question);
+  const answeredCount = questions.filter((s) => Boolean(state.answers?.[s.question.id])).length;
+  if (questions.length > 0) {
+    rows.push(
+      `<button type="button" class="checklist-row" data-tab="plan"><span>Plan questions</span><span class="checklist-meta">${answeredCount}/${questions.length} answered</span></button>`,
+    );
+  }
+  if (state.visual) {
+    const label = state.visual.appUrl ? "Live app inspector" : "Before / after visual";
+    rows.push(
+      `<button type="button" class="checklist-row" data-tab="visual"><span>${label}</span><span class="checklist-meta">Pin feedback →</span></button>`,
+    );
+  }
+  const diffCount = (state.diffFiles ?? []).length;
+  if (diffCount > 0) {
+    rows.push(
+      `<button type="button" class="checklist-row" data-tab="diff"><span>Diff preview</span><span class="checklist-meta">${diffCount} file${diffCount === 1 ? "" : "s"}</span></button>`,
+    );
+  }
+
+  return `
+    <div class="tray-empty-card">
+      <p class="tray-empty-title">No annotations yet</p>
+      <p class="tray-empty-sub">Click a walkthrough card, plan heading, diff line, screenshot, or live app element to pin a note.</p>
+      ${rows.length > 0 ? `<div class="checklist">${rows.join("")}</div>` : ""}
+    </div>`;
+}
+
 export function renderTray(state, ctx) {
   if (!state) return;
   const readOnly = Boolean(ctx.isReadOnly);
   const dis = readOnly ? " disabled" : "";
-  const ansCount = Object.keys(state.answers).length;
+  const ansCount = Object.keys(state.answers ?? {}).length;
   document.getElementById("ann-count").textContent = String(state.annotations.length);
   document.getElementById("stats-pill").textContent =
     `${state.annotations.length} annotation${state.annotations.length === 1 ? "" : "s"} · ${ansCount} answer${ansCount === 1 ? "" : "s"}`;
@@ -56,14 +86,27 @@ export function renderTray(state, ctx) {
     approved: `Round ${state.roundNumber} · Approved`,
     dismissed: `Round ${state.roundNumber} · Dismissed`,
   };
-  document.getElementById("phase-pill").textContent = phaseLabels[state.phase] || "Reviewing";
+  const phasePill = document.getElementById("phase-pill");
+  if (phasePill) {
+    phasePill.textContent = phaseLabels[state.phase] || "Reviewing";
+    phasePill.className = `pill pill-phase${state.phase === "working" ? " is-working" : state.phase === "approved" ? " is-approved" : ""}`;
+  }
+
+  const toggleOutputBtn = document.getElementById("toggle-output");
+  if (toggleOutputBtn) {
+    toggleOutputBtn.setAttribute("aria-expanded", String(Boolean(ctx.showOutput)));
+  }
 
   const bannerEl = document.getElementById("decision-banner");
   if (state.phase === "working") {
-    bannerEl.innerHTML = `<div class="decision-banner annotated">Feedback sent — keeping this tab live while the agent applies edits.</div>`;
+    bannerEl.innerHTML = `
+      <div class="decision-banner annotated">
+        <div class="decision-banner-head"><span class="pulse-dot" aria-hidden="true"></span><span>Feedback sent — baton passed to agent</span></div>
+        <span style="font-weight:400">Keeping this tab live while the agent applies edits for Round ${state.roundNumber + 1}.</span>
+      </div>`;
   } else if (state.lastDecision) {
     const d = state.lastDecision;
-    bannerEl.innerHTML = `<div class="decision-banner ${esc(d.decision)}">Last decision (R${d.roundNumber}): ${esc(d.decision)} (${esc(new Date(d.submittedAt).toLocaleTimeString())})</div>`;
+    bannerEl.innerHTML = `<div class="decision-banner ${esc(d.decision)}"><div class="decision-banner-head">Last decision (R${d.roundNumber}): ${esc(d.decision)}</div><span style="font-weight:400;opacity:0.85">${esc(new Date(d.submittedAt).toLocaleTimeString())}</span></div>`;
   } else {
     bannerEl.innerHTML = "";
   }
@@ -75,56 +118,70 @@ export function renderTray(state, ctx) {
   });
 
   const filtered = filterAnnotations(state.annotations, ctx.trayFilter);
+  const fixedUnaccepted = !readOnly
+    ? (state.annotations ?? []).filter((a) => state.resolutions?.[a.id]?.verdict === "fixed" && a.status !== "accepted")
+    : [];
 
   const listEl = document.getElementById("annotations-root");
   if (filtered.length === 0) {
-    listEl.innerHTML = `<p class="empty">${state.annotations.length === 0 ? "No annotations yet. Click a walkthrough card, plan heading, diff line, screenshot, or live app element." : "No annotations match this filter."}</p>`;
+    listEl.innerHTML =
+      state.annotations.length === 0
+        ? renderEmptyChecklist(state)
+        : `<p class="empty">No annotations match this filter.</p>`;
   } else {
-    listEl.innerHTML = filtered
-      .map((ann) => {
-        const res = state.resolutions?.[ann.id];
-        const statusChip = `<span class="chip ${esc(ann.status)}">${esc(ann.status)}</span>`;
-        const resHtml = res
-          ? `
-            <div class="resolution-box ${esc(res.verdict)}">
-              <strong>${esc(res.verdict)}</strong> (R${res.resolvedInRound}): ${esc(res.explanation)}
-              <div class="btn-row" style="margin-top:5px">
-                ${ann.status !== "accepted" ? `<button type="button" class="ghost" data-ann-status="accepted" data-ann-id="${esc(ann.id)}"${dis}>Accept fix</button>` : ""}
-                ${ann.status !== "reopened" ? `<button type="button" class="ghost" data-ann-status="reopened" data-ann-id="${esc(ann.id)}"${dis}>Re-open</button>` : ""}
-              </div>
-            </div>`
-          : "";
+    const bulkHtml =
+      fixedUnaccepted.length > 1
+        ? `<div class="btn-row" style="justify-content:flex-end;margin-bottom:8px">
+             <button type="button" class="ghost active" data-accept-all-fixed="1">Accept all fixed (${fixedUnaccepted.length})</button>
+           </div>`
+        : "";
+    listEl.innerHTML =
+      bulkHtml +
+      filtered
+        .map((ann) => {
+          const res = state.resolutions?.[ann.id];
+          const statusChip = `<span class="chip ${esc(ann.status)}">${esc(ann.status)}</span>`;
+          const resHtml = res
+            ? `
+              <div class="resolution-box ${esc(res.verdict)}">
+                <strong>${esc(res.verdict)}</strong> (R${res.resolvedInRound}): ${esc(res.explanation)}
+                <div class="btn-row" style="margin-top:6px">
+                  ${ann.status !== "accepted" ? `<button type="button" class="ghost" data-ann-status="accepted" data-ann-id="${esc(ann.id)}"${dis}>Accept fix</button>` : ""}
+                  ${ann.status !== "reopened" ? `<button type="button" class="ghost" data-ann-status="reopened" data-ann-id="${esc(ann.id)}"${dis}>Re-open</button>` : ""}
+                </div>
+              </div>`
+            : "";
 
-        return `
-          <div class="ann-card" data-tray-ann="${esc(ann.id)}">
-            <div class="ann-meta">
-              <button type="button" class="ann-jump" data-jump-ann="${esc(ann.id)}" title="Jump to anchor">
-                <span class="surface-tag">${esc(ann.surface)}</span>
-                ${esc(ann.target)} · ${esc(ann.anchor)}
-              </button>
-              <span class="btn-row">
-                ${statusChip}
-                <button type="button" class="ghost" data-edit-ann="${esc(ann.id)}"${dis}>Edit</button>
-                <button type="button" class="danger-ghost" data-del-id="${esc(ann.id)}"${dis}>Remove</button>
-              </span>
-            </div>
-            ${
-              ctx.editingAnnId === ann.id && !readOnly
-                ? `<div class="composer" style="margin:6px 0 4px">
-                    <textarea id="edit-ann-text" aria-label="Edit annotation comment">${esc(ann.comment)}</textarea>
-                    <div class="btn-row">
-                      <button type="button" class="primary" data-save-edit-ann="${esc(ann.id)}">Save</button>
-                      <button type="button" data-cancel-edit-ann="1">Cancel</button>
-                    </div>
-                  </div>`
-                : `<div>${esc(ann.comment)}</div>`
-            }
-            ${renderDomDetails(ann.dom)}
-            ${resHtml}
-            <div style="font-size:10.5px;color:var(--muted);margin-top:4px;">R${ann.roundCreated} · ${esc(ann.source)} · ${esc(ann.id)}</div>
-          </div>`;
-      })
-      .join("");
+          return `
+            <div class="ann-card" data-tray-ann="${esc(ann.id)}">
+              <div class="ann-meta">
+                <button type="button" class="ann-jump" data-jump-ann="${esc(ann.id)}" title="Jump to anchor">
+                  <span class="surface-tag">${esc(ann.surface)}</span>
+                  ${esc(ann.target)} · ${esc(ann.anchor)}
+                </button>
+                <span class="btn-row">
+                  ${statusChip}
+                  <button type="button" class="ghost" data-edit-ann="${esc(ann.id)}"${dis}>Edit</button>
+                  <button type="button" class="danger-ghost" data-del-id="${esc(ann.id)}"${dis}>Remove</button>
+                </span>
+              </div>
+              ${
+                ctx.editingAnnId === ann.id && !readOnly
+                  ? `<div class="composer" style="margin:6px 0 4px">
+                      <textarea id="edit-ann-text" aria-label="Edit annotation comment">${esc(ann.comment)}</textarea>
+                      <div class="btn-row">
+                        <button type="button" class="primary" data-save-edit-ann="${esc(ann.id)}">Save</button>
+                        <button type="button" data-cancel-edit-ann="1">Cancel</button>
+                      </div>
+                    </div>`
+                  : `<div>${esc(ann.comment)}</div>`
+              }
+              ${renderDomDetails(ann.dom)}
+              ${resHtml}
+              <div class="ann-footer" title="${esc(ann.id)}">R${ann.roundCreated} · ${esc(ann.source)}</div>
+            </div>`;
+        })
+        .join("");
   }
 
   const outputEl = document.getElementById("output-root");
@@ -135,11 +192,12 @@ export function renderTray(state, ctx) {
       ? ctx.outputMode === "json"
         ? JSON.stringify(payload, null, 2)
         : payload.agentPrompt
-      : "Click Approve, Send Feedback, or Dismiss to generate the ReviewDecision v2 payload.";
+      : "Click Approve, Send Feedback, or Dismiss to generate the agent prompt or JSON output.";
+    const promptActive = ctx.outputMode !== "json";
     outputEl.innerHTML = `
       <div class="btn-row" style="margin-top:8px;">
-        <button type="button" class="ghost" data-out-mode="prompt">Agent Prompt</button>
-        <button type="button" class="ghost" data-out-mode="json">Raw JSON</button>
+        <button type="button" class="ghost${promptActive ? " active" : ""}" data-out-mode="prompt" aria-pressed="${String(promptActive)}">Agent Prompt</button>
+        <button type="button" class="ghost${!promptActive ? " active" : ""}" data-out-mode="json" aria-pressed="${String(!promptActive)}">Raw JSON</button>
         <button type="button" class="ghost" data-export-md="1">Download .md</button>
       </div>
       <div class="output-box">${esc(content)}</div>`;

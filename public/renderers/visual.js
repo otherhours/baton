@@ -37,7 +37,7 @@ export function renderVisual(root, state, ctx) {
     ctx.activeComposer &&
     ctx.activeComposer.surface === "dom" &&
     typeof ctx.activeComposer.xPct === "number"
-      ? `<span class="pin-marker draft" style="left:${ctx.activeComposer.xPct}%;top:${ctx.activeComposer.yPct}%">+</span>`
+      ? `<span class="pin-marker draft" aria-label="New draft pin" style="left:${ctx.activeComposer.xPct}%;top:${ctx.activeComposer.yPct}%">+</span>`
       : "";
 
   let controlsHtml = "";
