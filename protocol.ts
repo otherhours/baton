@@ -2,6 +2,8 @@ export type ReviewSurface = "diff" | "plan" | "diagram" | "dom";
 
 export type DecisionKind = "approved" | "annotated" | "dismissed";
 
+export type SessionPhase = "reviewing" | "working" | "approved" | "dismissed";
+
 export interface ReviewAnnotation {
   id: string;
   surface: ReviewSurface;
@@ -88,16 +90,19 @@ export interface ReviewSessionSnapshot {
   annotations: ReviewAnnotation[];
   answers: Record<string, ReviewAnswer>;
   notes: string;
+  phase: SessionPhase;
   lastDecision: ReviewDecision | null;
 }
 
 export type SessionEvent =
   | { type: "snapshot"; session: ReviewSessionSnapshot }
+  | { type: "session_updated"; session: ReviewSessionSnapshot }
   | { type: "annotation_added"; annotation: ReviewAnnotation }
   | { type: "annotation_removed"; id: string }
   | { type: "answer_updated"; answer: ReviewAnswer }
-  | { type: "submitted"; decision: ReviewDecision }
-  | { type: "reset"; session: ReviewSessionSnapshot };
+  | { type: "submitted"; decision: ReviewDecision; phase: SessionPhase }
+  | { type: "reset"; session: ReviewSessionSnapshot }
+  | { type: "closed" };
 
 export function formatAgentPrompt(
   decision: DecisionKind,
