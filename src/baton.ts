@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,13 @@ import {
   resolveDataDir,
   sanitizeSessionId,
 } from "./security.ts";
-import { loadResolutionsFile, loadSummaryFile } from "./summary.ts";
+import {
+  loadResolutionsFile,
+  loadSummaryFile,
+  normalizeResolutions,
+  normalizeSummary,
+  parseSummaryMarkdown,
+} from "./summary.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const serverScript = join(__dirname, "server.ts");
@@ -28,20 +34,26 @@ Usage:
 
 Options:
   --plan <path>            Optional Markdown plan with :::question / -multi / -text blocks
-  --summary <path>         Optional walkthrough summary (.json or .md)
-  --resolutions <path>     Optional agent verdicts JSON for previous-round annotations
+  --summary <path|->       Optional walkthrough summary (.json, .md, or '-' for stdin)
+  --resolutions <path|->   Optional agent verdicts JSON (or '-' for stdin)
   --base <ref>             Git base ref to compare against (auto-detected if omitted)
   --before <path>          Before screenshot/SVG asset path
   --after <path>           After screenshot/SVG asset path
   --url <url>              Running local app URL (http://localhost:PORT/) for DOM annotation
   --live-mode <mode>       iframe | tab | snippet (default: iframe)
   --insecure-localhost     Allow self-signed HTTPS loopback dev server in proxy
+  --ca-cert <path>         Custom CA certificate PEM path for HTTPS loopback proxy
+  --proxy-port <n>         Pin the live-app proxy to a fixed local port (useful for SSH)
   --session <id>           Explicit session id (defaults to <repo>-<hash>)
   --port <n>               Server port (default: 4310)
   --data-dir <path>        Override storage dir (default: ~/.local/state/baton)
   --idle-minutes <n>       Optional idle timeout to auto-close inactive sessions
   --new-round              Force advancing to the next review round
   --reset                  Clear draft annotations, answers, and round history
+  --no-wait                Start/update session and exit immediately with the URL
+  --wait-timeout <sec>     Fail with exit 3 if no decision arrives within N seconds
+  --status                 Print current phase, round, and last decision for session
+  --export <md|json>       Export a standalone review report for the session
   --json                   Print ReviewDecision v2 JSON on stdout
   --open                   Open the session URL in your browser
   --no-open                No-op (kept for compatibility)
@@ -51,9 +63,10 @@ Options:
   --help, -h               Show this help text
 
 Exit codes:
-  0  approved
+  0  approved (or --no-wait / --status / --export succeeded)
   1  annotated or dismissed
   2  startup/usage failure
+  3  wait timeout (--wait-timeout expired)
 `;
 
 function openBrowser(url: string): void {
@@ -143,12 +156,18 @@ export async function runCli(argv: string[]): Promise<number> {
         url: { type: "string" },
         "live-mode": { type: "string" },
         "insecure-localhost": { type: "boolean", default: false },
+        "ca-cert": { type: "string" },
+        "proxy-port": { type: "string" },
         session: { type: "string" },
         port: { type: "string" },
         "data-dir": { type: "string" },
         "idle-minutes": { type: "string" },
         "new-round": { type: "boolean", default: false },
         reset: { type: "boolean", default: false },
+        "no-wait": { type: "boolean", default: false },
+        "wait-timeout": { type: "string" },
+        status: { type: "boolean", default: false },
+        export: { type: "string" },
         json: { type: "boolean", default: false },
         open: { type: "boolean", default: false },
         "no-open": { type: "boolean", default: false },
@@ -254,6 +273,59 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
+  const sessionId = explicitSessionId ?? defaultSessionIdForRepo(repoRoot);
+
+  if (v.status) {
+    const state = await checkBatonHealth(requestedPort);
+    if (state !== "baton") {
+      console.error(`No baton server running on port ${requestedPort}`);
+      return 2;
+    }
+    const res = await fetch(`http://127.0.0.1:${requestedPort}/api/sessions/${encodeURIComponent(sessionId)}`);
+    if (!res.ok) {
+      console.error(`Session not found: ${sessionId}`);
+      return 2;
+    }
+    const snap = (await res.json()) as ReviewSessionSnapshot;
+    const openCount = snap.annotations.filter((a) => a.status === "open" || a.status === "reopened").length;
+    if (v.json) {
+      process.stdout.write(`${JSON.stringify({
+        sessionId: snap.sessionId,
+        roundNumber: snap.roundNumber,
+        phase: snap.phase,
+        openAnnotationCount: openCount,
+        lastDecision: snap.lastDecision,
+      }, null, 2)}\n`);
+    } else {
+      console.log(
+        `${snap.sessionId}  round=${snap.roundNumber}  phase=${snap.phase}  open=${openCount}  lastDecision=${snap.lastDecision?.decision ?? "none"}`,
+      );
+    }
+    return 0;
+  }
+
+  if (typeof v.export === "string") {
+    const fmt = v.export.toLowerCase();
+    if (fmt !== "md" && fmt !== "json") {
+      console.error(`Invalid --export format: ${v.export}. Expected md or json.`);
+      return 2;
+    }
+    const state = await checkBatonHealth(requestedPort);
+    if (state !== "baton") {
+      console.error(`No baton server running on port ${requestedPort}`);
+      return 2;
+    }
+    const res = await fetch(
+      `http://127.0.0.1:${requestedPort}/api/sessions/${encodeURIComponent(sessionId)}/export?format=${fmt}`,
+    );
+    if (!res.ok) {
+      console.error(`Failed to export session ${sessionId}: HTTP ${res.status}`);
+      return 2;
+    }
+    process.stdout.write(await res.text());
+    return 0;
+  }
+
   const planPath = typeof v.plan === "string" ? v.plan : undefined;
   const summaryPath = typeof v.summary === "string" ? v.summary : undefined;
   const resolutionsPath = typeof v.resolutions === "string" ? v.resolutions : undefined;
@@ -262,13 +334,22 @@ export async function runCli(argv: string[]): Promise<number> {
   const appUrl = typeof v.url === "string" ? v.url : undefined;
   const baseRef = typeof v.base === "string" ? v.base : undefined;
   const idleMinutes = typeof v["idle-minutes"] === "string" ? v["idle-minutes"] : undefined;
+  const caCertPath = typeof v["ca-cert"] === "string" ? resolve(repoRoot, v["ca-cert"]) : undefined;
+  const proxyPortRaw = typeof v["proxy-port"] === "string" ? v["proxy-port"] : undefined;
+  const waitTimeoutRaw = typeof v["wait-timeout"] === "string" ? v["wait-timeout"] : undefined;
+
+  if (summaryPath === "-" && resolutionsPath === "-") {
+    console.error("Cannot read both --summary and --resolutions from stdin ('-').");
+    return 2;
+  }
 
   for (const [label, filePath] of [
     ["--plan", planPath],
-    ["--summary", summaryPath],
-    ["--resolutions", resolutionsPath],
+    ["--summary", summaryPath === "-" ? undefined : summaryPath],
+    ["--resolutions", resolutionsPath === "-" ? undefined : resolutionsPath],
     ["--before", beforePath],
     ["--after", afterPath],
+    ["--ca-cert", caCertPath],
   ] as const) {
     if (filePath && !existsSync(resolve(repoRoot, filePath))) {
       console.error(`File not found for ${label}: ${filePath}`);
@@ -279,14 +360,25 @@ export async function runCli(argv: string[]): Promise<number> {
   let summaryPayload = undefined;
   let resolutionsPayload = undefined;
   try {
-    if (summaryPath) summaryPayload = loadSummaryFile(repoRoot, summaryPath);
-    if (resolutionsPath) resolutionsPayload = loadResolutionsFile(repoRoot, resolutionsPath);
+    if (summaryPath === "-") {
+      const rawStdin = readFileSync(0, "utf8").trim();
+      summaryPayload = rawStdin.startsWith("{")
+        ? normalizeSummary(JSON.parse(rawStdin))
+        : parseSummaryMarkdown(rawStdin);
+    } else if (summaryPath) {
+      summaryPayload = loadSummaryFile(repoRoot, summaryPath);
+    }
+    if (resolutionsPath === "-") {
+      const rawStdin = readFileSync(0, "utf8").trim();
+      resolutionsPayload = normalizeResolutions(JSON.parse(rawStdin));
+    } else if (resolutionsPath) {
+      resolutionsPayload = loadResolutionsFile(repoRoot, resolutionsPath);
+    }
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     return 2;
   }
 
-  const sessionId = explicitSessionId ?? defaultSessionIdForRepo(repoRoot);
   let activePort = requestedPort === 0 ? await pickFreePort() : requestedPort;
   let health = await checkBatonHealth(activePort);
   let reusedExisting = false;
@@ -326,6 +418,8 @@ export async function runCli(argv: string[]): Promise<number> {
       sessionId,
     ];
     if (idleMinutes) serverArgs.push("--idle-minutes", idleMinutes);
+    if (caCertPath) serverArgs.push("--ca-cert", caCertPath);
+    if (proxyPortRaw) serverArgs.push("--proxy-port", proxyPortRaw);
 
     const child = spawn(process.execPath, serverArgs, {
       detached: true,
@@ -410,11 +504,27 @@ export async function runCli(argv: string[]): Promise<number> {
     openBrowser(displayUrl);
   }
 
+  if (v["no-wait"]) {
+    if (v.json) {
+      process.stdout.write(`${JSON.stringify({ sessionId: snap.sessionId, roundNumber: snap.roundNumber, url: displayUrl, phase: snap.phase }, null, 2)}\n`);
+    } else {
+      process.stdout.write(`${displayUrl}\n`);
+    }
+    return 0;
+  }
+
   let decision: ReviewDecision;
   try {
-    const waitRes = await fetch(`${sessionApiUrl}/wait`, {
+    const waitQuery = waitTimeoutRaw ? `?timeout=${encodeURIComponent(waitTimeoutRaw)}` : "";
+    const waitRes = await fetch(`${sessionApiUrl}/wait${waitQuery}`, {
       headers: { "x-baton-token": token },
     });
+    if (waitRes.status === 408) {
+      const timeoutPayload = await waitRes.text();
+      console.error(`baton wait timed out after ${waitTimeoutRaw}s: ${displayUrl}`);
+      if (v.json) process.stdout.write(`${timeoutPayload}\n`);
+      return 3;
+    }
     if (!waitRes.ok) {
       throw new Error(`HTTP ${waitRes.status}: ${await waitRes.text()}`);
     }

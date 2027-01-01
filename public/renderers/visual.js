@@ -18,7 +18,7 @@ export function renderVisual(root, state, ctx) {
       iframeEl.removeAttribute("src");
       delete iframeEl.dataset.mountedProxyUrl;
     }
-    staticEl.innerHTML = `<p class="empty">No screenshot or live app attached. Run with <code>--before a.png --after b.png</code> or <code>--url http://localhost:3000</code>.</p>`;
+    staticEl.innerHTML = `<div class="empty"><p><strong>No screenshot or live app attached yet.</strong></p><p>Re-run baton with <code>--before before.png --after after.png</code> for visual comparison or <code>--url http://localhost:3000</code> to inspect your live app.</p></div>`;
     return;
   }
 
@@ -29,7 +29,7 @@ export function renderVisual(root, state, ctx) {
   const pinsHtml = domPins
     .map(
       (pin, idx) =>
-        `<span class="pin-marker ${esc(pin.status)}" data-pin-id="${esc(pin.id)}" style="left:${pin.xPct}%;top:${pin.yPct}%" title="${esc(pin.comment)}">${idx + 1}</span>`,
+        `<button type="button" class="pin-marker ${esc(pin.status)}" data-pin-id="${esc(pin.id)}" style="left:${pin.xPct}%;top:${pin.yPct}%" aria-label="Pin ${idx + 1}: ${esc(pin.comment)}" title="${esc(pin.comment)}">${idx + 1}</button>`,
     )
     .join("");
   const draftPinHtml =
@@ -103,8 +103,21 @@ export function renderVisual(root, state, ctx) {
     }
   }
   shellEl.hidden = !showIframe;
+  const authBannerEl = shellEl?.querySelector("#auth-cookie-banner");
+  if (authBannerEl) {
+    authBannerEl.hidden = !(showIframe && v.authCookieWarning);
+  }
   if (noticeEl) {
     noticeEl.hidden = !(showIframe && ctx.iframeTimedOut);
+  }
+  if (iframeEl) {
+    const vp = ctx.iframeViewport || "full";
+    iframeEl.style.width = vp === "full" ? "100%" : `${vp}px`;
+    shellEl.querySelectorAll("[data-viewport]").forEach((btn) => {
+      const active = btn.dataset.viewport === vp;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
   }
 
   const primaryImgUrl = v.afterUrl ?? v.beforeUrl;
@@ -140,6 +153,7 @@ export function renderVisual(root, state, ctx) {
           <div class="pin-stage" data-pin-stage="1" data-pin-target="${esc(v.label)}">
             <img src="${esc(v.beforeUrl)}" alt="Before" />
             <img src="${esc(v.afterUrl)}" alt="After" class="pin-overlay-after" style="clip-path:inset(0 0 0 ${100 - ctx.sliderPct}%)" />
+            <button type="button" class="slider-handle" id="slider-handle" style="left:${100 - ctx.sliderPct}%" aria-label="Drag to compare before and after"></button>
             ${pinsHtml}
             ${draftPinHtml}
           </div>
@@ -151,13 +165,26 @@ export function renderVisual(root, state, ctx) {
             <div class="visual-frame-head">Before</div>
             <div class="pin-stage" data-pin-stage="1" data-pin-target="${esc(v.label)} (before)">
               <img src="${esc(v.beforeUrl)}" alt="Before" />
+              ${domPins
+                .filter((p) => String(p.target).endsWith("(before)"))
+                .map((pin) => {
+                  const idx = domPins.indexOf(pin);
+                  return `<button type="button" class="pin-marker ${esc(pin.status)}" data-pin-id="${esc(pin.id)}" style="left:${pin.xPct}%;top:${pin.yPct}%" aria-label="Pin ${idx + 1}: ${esc(pin.comment)}" title="${esc(pin.comment)}">${idx + 1}</button>`;
+                })
+                .join("")}
             </div>
           </div>
           <div class="visual-frame">
             <div class="visual-frame-head">After${readOnly ? "" : " (click to pin feedback)"}</div>
             <div class="pin-stage" data-pin-stage="1" data-pin-target="${esc(v.label)}">
               <img src="${esc(v.afterUrl)}" alt="After" />
-              ${pinsHtml}
+              ${domPins
+                .filter((p) => !String(p.target).endsWith("(before)"))
+                .map((pin) => {
+                  const idx = domPins.indexOf(pin);
+                  return `<button type="button" class="pin-marker ${esc(pin.status)}" data-pin-id="${esc(pin.id)}" style="left:${pin.xPct}%;top:${pin.yPct}%" aria-label="Pin ${idx + 1}: ${esc(pin.comment)}" title="${esc(pin.comment)}">${idx + 1}</button>`;
+                })
+                .join("")}
               ${draftPinHtml}
             </div>
           </div>

@@ -17,7 +17,9 @@ let showOutput = false;
 let outputMode = "prompt";
 let visualMode = "side";
 let liveMode = "iframe";
+let iframeViewport = "full";
 let sliderPct = 50;
+let editingAnnId = null;
 let diffScope = "all";
 let diffScopeUserChosen = false;
 let lastSeenRound = null;
@@ -167,10 +169,21 @@ function scheduleIframeHandshakeCheck() {
   }, 2500);
 }
 
+function announce(message) {
+  const el = document.getElementById("live-announcer");
+  if (!el) return;
+  el.textContent = "";
+  requestAnimationFrame(() => {
+    el.textContent = message;
+  });
+}
+
 function setActiveTab(name) {
   activeTab = name;
   document.querySelectorAll(".tab").forEach((el) => {
-    el.classList.toggle("active", el.dataset.tab === name);
+    const active = el.dataset.tab === name;
+    el.classList.toggle("active", active);
+    el.setAttribute("aria-selected", String(active));
   });
   ["walkthrough", "visual", "plan", "diff"].forEach((tab) => {
     const el = document.getElementById(`tab-${tab}`);
@@ -286,7 +299,9 @@ function renderContext() {
     renderComposer,
     visualMode,
     liveMode,
+    iframeViewport,
     sliderPct,
+    editingAnnId,
     diffScope,
     trayFilter,
     showOutput,
@@ -299,12 +314,23 @@ function renderContext() {
 function renderHeaderSelectors() {
   const sessSel = document.getElementById("session-switcher");
   const sessions = state?.activeSessions ?? [];
+  if (state) {
+    const phaseTag =
+      state.phase === "reviewing"
+        ? "Waiting"
+        : state.phase === "working"
+          ? "Working"
+          : state.phase === "approved"
+            ? "Approved"
+            : "Dismissed";
+    document.title = `[${phaseTag}] baton — ${state.sessionId}`;
+  }
   if (sessions.length > 1) {
     sessSel.hidden = false;
     sessSel.innerHTML = sessions
       .map(
         (s) =>
-          `<option value="${esc(s.sessionId)}" ${s.sessionId === currentSessionId ? "selected" : ""}>${esc(s.label)} (${esc(s.sessionId)}) · R${s.roundNumber}</option>`,
+          `<option value="${esc(s.sessionId)}" ${s.sessionId === currentSessionId ? "selected" : ""}>[${esc(s.phase)}] ${esc(s.label)} · R${s.roundNumber}${s.openAnnotationCount > 0 ? ` (${s.openAnnotationCount} open)` : ""}</option>`,
       )
       .join("");
   } else {
@@ -599,9 +625,16 @@ function connectSse() {
       renderPlan(document.getElementById("tab-plan"), state, renderContext());
       renderTray(state, renderContext());
       restoreDraftInputs(draft);
+    } else if (evt.type === "focus_annotation") {
+      const ann = state?.annotations?.find((a) => a.id === evt.id);
+      if (ann) {
+        flashEl(document.querySelector(`[data-tray-ann="${CSS.escape(ann.id)}"]`));
+        void jumpToAnnotation(ann);
+      }
     } else if (evt.type === "submitted") {
       state.lastDecision = evt.decision;
       state.phase = evt.phase ?? state.phase;
+      announce(`Round ${evt.decision.roundNumber} submitted: ${evt.decision.decision}`);
       renderTray(state, renderContext());
       renderHeaderSelectors();
     } else if (evt.type === "sessions_changed") {
@@ -684,8 +717,34 @@ document.addEventListener("click", async (event) => {
 
   const jumpFileBtn = event.target.closest("[data-jump-file]");
   if (jumpFileBtn) {
+    const filePath = jumpFileBtn.dataset.jumpFile;
+    const visibleNow = getVisibleDiffFiles(state, diffScope);
+    if (!visibleNow.some((f) => f.path === filePath)) {
+      diffScope = "all";
+      diffScopeUserChosen = true;
+      renderDiff(document.getElementById("tab-diff"), state, renderContext());
+    }
     setActiveTab("diff");
-    flashEl(document.querySelector(`[data-diff-file="${CSS.escape(jumpFileBtn.dataset.jumpFile)}"]`));
+    flashEl(document.querySelector(`[data-diff-file="${CSS.escape(filePath)}"]`));
+    return;
+  }
+
+  const vpBtn = event.target.closest("[data-viewport]");
+  if (vpBtn) {
+    iframeViewport = vpBtn.dataset.viewport;
+    renderVisualSurface();
+    return;
+  }
+
+  if (event.target.id === "export-btn" || event.target.closest("[data-export-md]")) {
+    const url = `${sessionApiBase()}/export?format=md`;
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `baton-${currentSessionId}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    announce("Exported Markdown review report.");
     return;
   }
 
@@ -844,10 +903,40 @@ document.addEventListener("click", async (event) => {
       target: diffRow.dataset.diffTarget,
       anchor: diffRow.dataset.diffAnchor,
       side: diffRow.dataset.diffSide,
+      diffLineStart: diffRow.dataset.diffLineNum ? Number.parseInt(diffRow.dataset.diffLineNum, 10) : undefined,
+      diffLineText: diffRow.dataset.diffLineText || undefined,
       source: "webview",
     };
     renderDiff(document.getElementById("tab-diff"), state, renderContext());
     document.getElementById("composer-text")?.focus();
+    return;
+  }
+
+  const editAnnBtn = event.target.closest("[data-edit-ann]");
+  if (editAnnBtn) {
+    editingAnnId = editAnnBtn.dataset.editAnn;
+    renderTray(state, renderContext());
+    document.getElementById("edit-ann-text")?.focus();
+    return;
+  }
+
+  if (event.target.closest("[data-cancel-edit-ann]")) {
+    editingAnnId = null;
+    renderTray(state, renderContext());
+    return;
+  }
+
+  const saveEditBtn = event.target.closest("[data-save-edit-ann]");
+  if (saveEditBtn) {
+    const nextComment = document.getElementById("edit-ann-text")?.value?.trim();
+    if (nextComment) {
+      await api(`${sessionApiBase()}/annotations/${encodeURIComponent(saveEditBtn.dataset.saveEditAnn)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ comment: nextComment }),
+      });
+    }
+    editingAnnId = null;
+    renderTray(state, renderContext());
     return;
   }
 
@@ -885,6 +974,17 @@ document.addEventListener("click", async (event) => {
     if (decision !== "dismissed") {
       await flushPendingAnswers();
     }
+    if (decision === "approved" && state) {
+      const openCount = state.annotations.filter((a) => a.status === "open" || a.status === "reopened").length;
+      const unansweredCount = (state.questions ?? []).filter((q) => !q.settled && !state.answers[q.id]).length;
+      const msgs = [];
+      if (openCount > 0) msgs.push(`${openCount} open/re-opened annotation(s)`);
+      if (unansweredCount > 0) msgs.push(`${unansweredCount} unanswered plan question(s)`);
+      if (msgs.length > 0) {
+        const ok = window.confirm(`Approve anyway? There are still ${msgs.join(" and ")}.`);
+        if (!ok) return;
+      }
+    }
     const notes = document.getElementById("summary-notes").value;
     await api(`${sessionApiBase()}/submit`, {
       method: "POST",
@@ -907,6 +1007,8 @@ document.addEventListener("input", (event) => {
     sliderPct = Number.parseInt(event.target.value, 10);
     const overlay = document.querySelector(".pin-overlay-after");
     if (overlay) overlay.style.clipPath = `inset(0 0 0 ${100 - sliderPct}%)`;
+    const handle = document.getElementById("slider-handle");
+    if (handle) handle.style.left = `${100 - sliderPct}%`;
     const head = document.querySelector(".visual-frame-head");
     if (head && head.textContent.includes("Overlay")) {
       head.textContent = `Before / After Overlay (${sliderPct}% after)`;
@@ -999,7 +1101,9 @@ document.addEventListener("keydown", async (event) => {
         ? (annCursor + 1) % visibleAnns.length
         : (annCursor - 1 + visibleAnns.length) % visibleAnns.length;
     const ann = visibleAnns[annCursor];
-    flashEl(document.querySelector(`[data-tray-ann="${CSS.escape(ann.id)}"]`));
+    const cardEl = document.querySelector(`[data-tray-ann="${CSS.escape(ann.id)}"]`);
+    flashEl(cardEl);
+    cardEl?.querySelector("[data-jump-ann]")?.focus?.();
     await jumpToAnnotation(ann);
   } else if (event.key === "n" || event.key === "p") {
     const visibleFiles = getVisibleDiffFiles(state, diffScope);
@@ -1009,8 +1113,50 @@ document.addEventListener("keydown", async (event) => {
       event.key === "n"
         ? (fileCursor + 1) % visibleFiles.length
         : (fileCursor - 1 + visibleFiles.length) % visibleFiles.length;
-    flashEl(document.querySelector(`[data-diff-file="${CSS.escape(visibleFiles[fileCursor].path)}"]`));
+    const fileEl = document.querySelector(`[data-diff-file="${CSS.escape(visibleFiles[fileCursor].path)}"]`);
+    flashEl(fileEl);
+    fileEl?.querySelector("[data-diff-target]")?.focus?.();
   }
+});
+
+// Keyboard activation on commentable diff rows (Enter / Space)
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const row = event.target?.closest?.("tr[data-diff-target]");
+  if (!row || isReadOnly()) return;
+  event.preventDefault();
+  row.click();
+});
+
+// Draggable overlay divider handle for visual slider comparison
+let draggingSlider = false;
+document.addEventListener("pointerdown", (event) => {
+  const handle = event.target?.closest?.("#slider-handle");
+  if (!handle) return;
+  event.preventDefault();
+  draggingSlider = true;
+});
+window.addEventListener("pointermove", (event) => {
+  if (!draggingSlider) return;
+  const stage = document.querySelector("#visual-static .pin-stage");
+  if (!stage) return;
+  const rect = stage.getBoundingClientRect();
+  if (!rect.width) return;
+  const leftPct = Math.max(0, Math.min(100, ((event.clientX - rect.left) / rect.width) * 100));
+  sliderPct = Math.round(100 - leftPct);
+  const overlay = stage.querySelector(".pin-overlay-after");
+  if (overlay) overlay.style.clipPath = `inset(0 0 0 ${leftPct}%)`;
+  const handle = stage.querySelector("#slider-handle");
+  if (handle) handle.style.left = `${leftPct}%`;
+  const input = document.getElementById("visual-slider");
+  if (input) input.value = String(sliderPct);
+  const head = document.querySelector("#visual-static .visual-frame-head");
+  if (head && head.textContent.includes("Overlay")) {
+    head.textContent = `Before / After Overlay (${sliderPct}% after)`;
+  }
+});
+window.addEventListener("pointerup", () => {
+  draggingSlider = false;
 });
 
 connectSse();

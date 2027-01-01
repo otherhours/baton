@@ -1,6 +1,6 @@
-import { esc, renderMarkdown } from "../markdown.js";
+import { esc, inlineMd, renderMarkdown } from "../markdown.js";
 
-function renderQuestionCard(q, answer, readOnly) {
+function renderQuestionCard(q, answer, readOnly, sessionId) {
   const selected = answer ? answer.selected : q.defaultSelected ?? [];
   const note = answer?.note ?? "";
   const textVal = answer?.text ?? "";
@@ -35,9 +35,9 @@ function renderQuestionCard(q, answer, readOnly) {
             <input type="${inputType}" name="q-${esc(q.id)}" value="${esc(choice.label)}"
               data-question-id="${esc(q.id)}" data-question-kind="${esc(q.kind)}" ${isSelected ? "checked" : ""}${dis} />
             <span>
-              <strong>${esc(choice.label)}</strong>
+              <strong>${inlineMd(choice.label, sessionId)}</strong>
               ${choice.recommended ? '<span class="rec-badge">Recommended</span>' : ""}
-              ${choice.detail ? `<br><span style="color:var(--muted)">${esc(choice.detail)}</span>` : ""}
+              ${choice.detail ? `<br><span style="color:var(--muted)">${inlineMd(choice.detail, sessionId)}</span>` : ""}
               ${choiceImgs}
             </span>
           </label>`;
@@ -55,11 +55,14 @@ function renderQuestionCard(q, answer, readOnly) {
 
   return `
     <div class="question-card ${q.settled ? "settled" : ""}" data-qid="${esc(q.id)}">
-      <div class="question-title">${esc(q.id)} · ${esc(q.prompt)} ${kindBadge} ${settledBadge}</div>
-      ${q.context ? `<div class="question-context">${esc(q.context)}</div>` : ""}
-      ${imagesHtml}
-      ${inputHtml}
+      <fieldset class="question-fieldset">
+        <legend class="question-legend">${esc(q.id)} · ${inlineMd(q.prompt, sessionId)} ${kindBadge} ${settledBadge}</legend>
+        ${q.context ? `<div class="question-context">${inlineMd(q.context, sessionId)}</div>` : ""}
+        ${imagesHtml}
+        ${inputHtml}
+      </fieldset>
       <input class="q-note" type="text" placeholder="Optional note for ${esc(q.id)}..."
+        aria-label="Optional note for ${esc(q.id)}"
         data-question-note="${esc(q.id)}" value="${esc(note)}"${dis} />
     </div>`;
 }
@@ -111,7 +114,7 @@ export function renderPlan(root, state, ctx) {
           return renderMarkdown(seg.content, mdOptions);
         }
         if (seg.type === "question" && seg.question) {
-          return renderQuestionCard(seg.question, state.answers[seg.question.id], readOnly);
+          return renderQuestionCard(seg.question, state.answers[seg.question.id], readOnly, state.sessionId);
         }
         return "";
       })
