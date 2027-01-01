@@ -29,22 +29,23 @@ export function renderWalkthrough(root, state, ctx) {
       ? `<span class="chip accepted">Agent walkthrough</span>`
       : `<span class="chip">Derived from git diff</span>`;
 
+  const arrowIcon = `<svg class="ui-icon ui-icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9m0 0-3.2-3.2M12.5 8l-3.2 3.2"/></svg>`;
   const quickJumps = [];
   if (state.visual) {
     quickJumps.push(
-      `<button type="button" class="quick-jump-btn" data-tab="visual">${state.visual.appUrl ? "Inspect Live App →" : "Review Visual →"}</button>`,
+      `<button type="button" class="quick-jump-btn" data-tab="visual">${state.visual.appUrl ? "Inspect Live App" : "Review Visual"}${arrowIcon}</button>`,
     );
   }
   const qCount = (state.planSegments ?? []).filter((s) => s.type === "question").length;
   if (state.planPath && state.planMarkdown?.trim()) {
     quickJumps.push(
-      `<button type="button" class="quick-jump-btn" data-tab="plan">Plan &amp; Questions${qCount > 0 ? ` (${qCount})` : ""} →</button>`,
+      `<button type="button" class="quick-jump-btn" data-tab="plan">Plan &amp; Questions${qCount > 0 ? ` (${qCount})` : ""}${arrowIcon}</button>`,
     );
   }
   const diffCount = (state.diffFiles ?? []).length;
   if (diffCount > 0) {
     quickJumps.push(
-      `<button type="button" class="quick-jump-btn" data-tab="diff">Diff Preview (${diffCount}) →</button>`,
+      `<button type="button" class="quick-jump-btn" data-tab="diff">Diff Preview (${diffCount})${arrowIcon}</button>`,
     );
   }
 
@@ -117,7 +118,7 @@ export function renderWalkthrough(root, state, ctx) {
                 <article class="change-card" data-change-id="${esc(ch.id)}">
                   <div class="change-head">
                     <div class="change-title">${esc(ch.title)}</div>
-                    <button type="button" class="ghost" data-walkthrough-comment="${esc(ch.id)}" data-walkthrough-label="${esc(ch.title)}"${dis}>Comment</button>
+                    <button type="button" class="ghost comment-trigger" data-walkthrough-comment="${esc(ch.id)}" data-walkthrough-label="${esc(ch.title)}"${dis}>Comment</button>
                   </div>
                   ${ch.intent ? `<p class="change-intent">${esc(ch.intent)}</p>` : ""}
                   <div class="chip-row">${filesHtml}${verifyHtml}</div>
