@@ -14,8 +14,8 @@ node diffy.ts \
   --plan examples/plan-bulk-actions.md
 ```
 
-- Picks a free localhost port and prints the session URL to `stderr`.
-- Opens the browser automatically (pass `--no-open` to skip).
+- Picks a free localhost port and prints the session URL to `stderr` at startup and again on exit.
+- Does not open the browser automatically (pass `--open` to opt in; `--no-open` is still accepted as a no-op).
 - Waits for **Approve**, **Send Feedback**, or **Dismiss**, emits `ReviewDecision` JSON on `stdout` (or Markdown prompt without `--json`), and exits `0` (`approved`), `1` (`annotated` / `dismissed`), or `2` (startup failure).
 
 ## Persistent demo server mode

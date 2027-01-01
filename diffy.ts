@@ -42,7 +42,7 @@ const afterPath = getFlag("--after");
 const appUrl = getFlag("--url");
 const sessionId = getFlag("--session") ?? "diffy-session";
 const asJson = hasFlag("--json");
-const noOpen = hasFlag("--no-open");
+const shouldOpen = hasFlag("--open") && !hasFlag("--no-open");
 
 for (const [label, filePath] of [
   ["--before", beforePath],
@@ -73,14 +73,17 @@ if (beforePath || afterPath || appUrl) {
     `diffy visual attached: before=${beforePath ?? "none"} after=${afterPath ?? "none"} url=${appUrl ?? "none"}`,
   );
 }
-console.error("Waiting for Approve, Send Feedback, or Dismiss in browser...");
+console.error(
+  `Waiting for Approve, Send Feedback, or Dismiss. Open ${running.url} when ready.`,
+);
 
-if (!noOpen) {
+if (shouldOpen) {
   openBrowser(running.url);
 }
 
 const onSignal = async () => {
   await running.close();
+  console.error(`diffy session stopped: ${running.url} (server closed)`);
   process.exit(130);
 };
 process.once("SIGINT", () => void onSignal());
@@ -88,6 +91,9 @@ process.once("SIGTERM", () => void onSignal());
 
 const decision = await running.waitForDecision();
 await running.close();
+console.error(
+  `diffy session finished (${decision.decision}): ${running.url} (server closed)`,
+);
 
 if (asJson) {
   process.stdout.write(`${JSON.stringify(decision, null, 2)}\n`);
