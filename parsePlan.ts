@@ -86,7 +86,7 @@ export function parseUnifiedDiff(diffText: string): DiffFile[] {
 
   for (const raw of diffText.split(/\r?\n/)) {
     if (raw.startsWith("diff --git ")) {
-      const match = raw.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      const match = raw.match(/^diff --git "?a\/(.+?)"? "?b\/(.+?)"?$/);
       current = { path: match ? match[2] : raw.slice(11), lines: [] };
       files.push(current);
       continue;

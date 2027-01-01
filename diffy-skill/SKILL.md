@@ -27,6 +27,7 @@ node diffy.ts \
 ```
 
 - `diffy.ts` prints the live URL to **stderr** and does **not** open the browser automatically (pass `--open` only if the user explicitly asks for it).
+- Omit `--base` unless comparing against a specific ref; `diffy` auto-detects the default branch (`main`, `master`, `origin/HEAD`, or `HEAD`) and falls back to `HEAD~1` when the working tree has no changes against it.
 - Give the user the URL right away when launching the session, and remind them of it again at the end when your turn or work finishes (noting whether the session is still waiting or already closed).
 - Wait for the process to exit. It emits one `ReviewDecision` JSON object on **stdout**.
 - While the session is open, an IDE/ADE native diff adapter can push gutter comments into the same live session via `POST <url>/api/annotations` with `{ "surface": "diff", "target": "...", "anchor": "line N", "side": "new", "comment": "...", "source": "ide-adapter" }`.

@@ -256,6 +256,35 @@
       color: var(--text);
     }
 
+    .diff-meta {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .diff-notice {
+      font-size: 12px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      margin-bottom: 12px;
+      border: 1px solid var(--warn);
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+
+    .diff-error {
+      font-size: 13px;
+      padding: 10px 12px;
+      border-radius: 6px;
+      margin-bottom: 12px;
+      border: 1px solid var(--danger);
+      color: var(--danger);
+    }
+
     .diff-file {
       border: 1px solid var(--border);
       border-radius: 8px;
@@ -731,12 +760,25 @@
       const root = document.getElementById("diff-root");
       if (!state) return;
 
-      if (!state.diffFiles.length) {
-        root.innerHTML = `<p class="empty">No diff files found against base ref.</p>`;
+      const refLabel = state.resolvedBaseRef ?? state.baseRef ?? "main";
+      const fileCount = state.diffFiles.length;
+      const metaHtml = `
+        <div class="diff-meta">
+          <span class="pill">Base: <code>${esc(refLabel)}</code></span>
+          <span class="pill">${fileCount} file${fileCount === 1 ? "" : "s"} changed</span>
+        </div>
+        ${state.diffFallbackReason ? `<div class="diff-notice">${esc(state.diffFallbackReason)}</div>` : ""}
+        ${state.diffError ? `<div class="diff-error">${esc(state.diffError)}</div>` : ""}`;
+
+      if (!fileCount) {
+        const emptyText = state.diffError
+          ? ""
+          : `<p class="empty">No diff files found against base ref <code>${esc(refLabel)}</code>. Pass <code>--base &lt;ref&gt;</code> to compare against another commit or branch.</p>`;
+        root.innerHTML = metaHtml + emptyText;
         return;
       }
 
-      root.innerHTML = state.diffFiles.map((file) => {
+      root.innerHTML = metaHtml + state.diffFiles.map((file) => {
         const rows = file.lines.map((line) => {
           const isCommentable = line.kind !== "hunk";
           const anchor = line.kind === "del"

@@ -79,6 +79,10 @@ export interface ReviewSessionSnapshot {
   planPath: string;
   planMarkdown: string;
   questions: PlanQuestion[];
+  baseRef: string;
+  resolvedBaseRef: string | null;
+  diffFallbackReason?: string;
+  diffError?: string;
   diffFiles: DiffFile[];
   visual: VisualArtifact | null;
   annotations: ReviewAnnotation[];
