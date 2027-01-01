@@ -1,0 +1,118 @@
+import { esc } from "../markdown.js";
+
+function renderDomDetails(dom) {
+  if (!dom) return "";
+  const lines = [];
+  if (dom.componentHint) lines.push(`<div><strong>${esc(dom.componentHint)}</strong></div>`);
+  lines.push(`<div>${esc(dom.route)} · ${dom.viewport.width}x${dom.viewport.height}</div>`);
+  lines.push(`<div>${esc(dom.selector)}</div>`);
+  const styleSummary = Object.entries(dom.computedStyles ?? {})
+    .slice(0, 6)
+    .map(([k, v]) => `${k}: ${v}`)
+    .join("; ");
+  return `
+    <div class="dom-meta">
+      ${lines.join("")}
+      ${styleSummary ? `<details style="margin-top:4px"><summary>Styles &amp; HTML</summary><div>${esc(styleSummary)}</div><div>${esc(dom.elementHtml)}</div></details>` : ""}
+    </div>`;
+}
+
+export function renderTray(state, ctx) {
+  if (!state) return;
+  const ansCount = Object.keys(state.answers).length;
+  document.getElementById("ann-count").textContent = String(state.annotations.length);
+  document.getElementById("stats-pill").textContent =
+    `${state.annotations.length} annotation${state.annotations.length === 1 ? "" : "s"} · ${ansCount} answer${ansCount === 1 ? "" : "s"}`;
+
+  const notesEl = document.getElementById("summary-notes");
+  if (document.activeElement !== notesEl && state.notes && !notesEl.value) {
+    notesEl.value = state.notes;
+  }
+
+  const phaseLabels = {
+    reviewing: `Round ${state.roundNumber} · Waiting`,
+    working: `Round ${state.roundNumber} · Agent working…`,
+    approved: `Round ${state.roundNumber} · Approved`,
+    dismissed: `Round ${state.roundNumber} · Dismissed`,
+  };
+  document.getElementById("phase-pill").textContent = phaseLabels[state.phase] || "Reviewing";
+
+  const bannerEl = document.getElementById("decision-banner");
+  if (state.phase === "working") {
+    bannerEl.innerHTML = `<div class="decision-banner annotated">Feedback sent — keeping this tab live while the agent applies edits.</div>`;
+  } else if (state.lastDecision) {
+    const d = state.lastDecision;
+    bannerEl.innerHTML = `<div class="decision-banner ${esc(d.decision)}">Last decision (R${d.roundNumber}): ${esc(d.decision)} (${esc(new Date(d.submittedAt).toLocaleTimeString())})</div>`;
+  } else {
+    bannerEl.innerHTML = "";
+  }
+
+  document.querySelectorAll("[data-tray-filter]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.trayFilter === ctx.trayFilter);
+  });
+
+  const filtered = state.annotations.filter((ann) => {
+    if (ctx.trayFilter === "open") return ann.status === "open" || ann.status === "reopened";
+    if (ctx.trayFilter === "resolved") {
+      return ann.status === "addressed" || ann.status === "accepted" || ann.status === "deferred" || ann.status === "disputed";
+    }
+    return true;
+  });
+
+  const listEl = document.getElementById("annotations-root");
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<p class="empty">${state.annotations.length === 0 ? "No annotations yet. Click a walkthrough card, plan heading, diff line, screenshot, or live app element." : "No annotations match this filter."}</p>`;
+  } else {
+    listEl.innerHTML = filtered
+      .map((ann) => {
+        const res = state.resolutions?.[ann.id];
+        const statusChip = `<span class="chip ${esc(ann.status)}">${esc(ann.status)}</span>`;
+        const resHtml = res
+          ? `
+            <div class="resolution-box ${esc(res.verdict)}">
+              <strong>${esc(res.verdict)}</strong> (R${res.resolvedInRound}): ${esc(res.explanation)}
+              <div class="btn-row" style="margin-top:5px">
+                ${ann.status !== "accepted" ? `<button type="button" class="ghost" data-ann-status="accepted" data-ann-id="${esc(ann.id)}">Accept fix</button>` : ""}
+                ${ann.status !== "reopened" ? `<button type="button" class="ghost" data-ann-status="reopened" data-ann-id="${esc(ann.id)}">Re-open</button>` : ""}
+              </div>
+            </div>`
+          : "";
+
+        return `
+          <div class="ann-card" data-tray-ann="${esc(ann.id)}">
+            <div class="ann-meta">
+              <button type="button" class="ann-jump" data-jump-ann="${esc(ann.id)}" title="Jump to anchor">
+                <span class="surface-tag">${esc(ann.surface)}</span>
+                ${esc(ann.target)} · ${esc(ann.anchor)}
+              </button>
+              <span class="btn-row">
+                ${statusChip}
+                <button type="button" class="danger-ghost" data-del-id="${esc(ann.id)}">Remove</button>
+              </span>
+            </div>
+            <div>${esc(ann.comment)}</div>
+            ${renderDomDetails(ann.dom)}
+            ${resHtml}
+            <div style="font-size:10.5px;color:var(--muted);margin-top:4px;">R${ann.roundCreated} · ${esc(ann.source)} · ${esc(ann.id)}</div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  const outputEl = document.getElementById("output-root");
+  outputEl.hidden = !ctx.showOutput;
+  if (ctx.showOutput) {
+    const payload = state.lastDecision;
+    const content = payload
+      ? ctx.outputMode === "json"
+        ? JSON.stringify(payload, null, 2)
+        : payload.agentPrompt
+      : "Click Approve, Send Feedback, or Dismiss to generate the ReviewDecision v2 payload.";
+    outputEl.innerHTML = `
+      <div class="btn-row" style="margin-top:8px;">
+        <button type="button" class="ghost" data-out-mode="prompt">Agent Prompt</button>
+        <button type="button" class="ghost" data-out-mode="json">Raw JSON</button>
+      </div>
+      <div class="output-box">${esc(content)}</div>`;
+  }
+}

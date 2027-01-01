@@ -1,0 +1,256 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import type { IncomingMessage } from "node:http";
+import { homedir } from "node:os";
+import { basename, join, resolve, sep } from "node:path";
+import type { DomAnchor } from "./protocol.ts";
+
+const SESSION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+export interface RuntimeInfo {
+  app: "diffy";
+  pid: number;
+  port: number;
+  token: string;
+  startedAt: string;
+}
+
+export function resolveDataDir(): string {
+  const explicit = process.env.DIFFY_DATA_DIR?.trim();
+  if (explicit) return resolve(explicit);
+  const xdg = process.env.XDG_STATE_HOME?.trim();
+  if (xdg) return resolve(xdg, "diffy");
+  return resolve(homedir(), ".local", "state", "diffy");
+}
+
+export function ensurePrivateDir(dirPath: string): void {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+}
+
+export function atomicWriteFileSync(
+  targetPath: string,
+  content: string | Buffer,
+  mode = 0o600,
+): void {
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+  writeFileSync(tmpPath, content, { mode });
+  renameSync(tmpPath, targetPath);
+}
+
+export function sanitizeSessionId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "." || trimmed === ".." || trimmed.includes("..")) {
+    throw new Error(`Invalid session id: "${raw}". Use 1-64 chars matching [a-zA-Z0-9._-].`);
+  }
+  if (!SESSION_ID_RE.test(trimmed)) {
+    throw new Error(`Invalid session id: "${raw}". Use 1-64 chars matching [a-zA-Z0-9._-].`);
+  }
+  return trimmed;
+}
+
+export function defaultSessionIdForRepo(repoRoot: string): string {
+  let canonical = resolve(repoRoot);
+  try {
+    canonical = realpathSync(canonical);
+  } catch {
+    // Directory may not exist yet in edge-case tests; fall back to resolved path.
+  }
+  const base = basename(canonical)
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32) || "repo";
+  const hash = createHash("sha256").update(canonical).digest("hex").slice(0, 8);
+  return `${base}-${hash}`;
+}
+
+export function confinePath(rootDir: string, candidate: string): string {
+  const rootResolved = resolve(rootDir);
+  const full = resolve(rootResolved, candidate);
+  if (full !== rootResolved && !full.startsWith(rootResolved + sep)) {
+    throw new Error(`Path escapes allowed directory: ${candidate}`);
+  }
+  return full;
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return LOOPBACK_HOSTS.has(normalized);
+}
+
+export function isSafeHttpUrl(raw?: string): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function isLoopbackHttpUrl(raw?: string): boolean {
+  if (!isSafeHttpUrl(raw)) return false;
+  try {
+    const parsed = new URL(raw!);
+    return isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function isAllowedOrigin(
+  origin: string | undefined,
+  allowedOrigins: Set<string>,
+): boolean {
+  // Non-browser local CLI callers omit Origin.
+  if (!origin) return true;
+  if (allowedOrigins.has(origin)) return true;
+  return false;
+}
+
+export function generateToken(): string {
+  return randomBytes(24).toString("base64url");
+}
+
+export function timingSafeTokenEqual(expected: string, actual: string): boolean {
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(actual, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+export function extractRequestToken(req: IncomingMessage, url: URL): string | undefined {
+  const header = req.headers["x-diffy-token"];
+  if (typeof header === "string" && header.trim()) return header.trim();
+  const query = url.searchParams.get("token");
+  if (query && query.trim()) return query.trim();
+  return undefined;
+}
+
+export function runtimeFilePath(dataDir: string, port?: number): string {
+  if (port !== undefined && port !== 4310) {
+    return join(dataDir, `runtime-${port}.json`);
+  }
+  return join(dataDir, "runtime.json");
+}
+
+export function writeRuntimeFile(dataDir: string, info: RuntimeInfo): string {
+  ensurePrivateDir(dataDir);
+  const path = runtimeFilePath(dataDir, info.port);
+  atomicWriteFileSync(path, JSON.stringify(info, null, 2), 0o600);
+  return path;
+}
+
+export function readRuntimeFile(dataDir: string, port?: number): RuntimeInfo | null {
+  const candidates =
+    port !== undefined && port !== 4310
+      ? [runtimeFilePath(dataDir, port), runtimeFilePath(dataDir)]
+      : [runtimeFilePath(dataDir)];
+  for (const path of candidates) {
+    if (!existsSync(path)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf8")) as RuntimeInfo;
+      if (parsed && parsed.app === "diffy" && typeof parsed.token === "string" && typeof parsed.port === "number") {
+        if (port === undefined || parsed.port === port) return parsed;
+      }
+    } catch {
+      // ignore corrupted runtime metadata
+    }
+  }
+  return null;
+}
+
+export function removeRuntimeFileIfOwned(dataDir: string, port: number, pid: number): void {
+  const path = runtimeFilePath(dataDir, port);
+  if (!existsSync(path)) return;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<RuntimeInfo>;
+    if (parsed.pid === pid && parsed.port === port) {
+      unlinkSync(path);
+    }
+  } catch {
+    // ignore cleanup races
+  }
+}
+
+const SENSITIVE_TAG_RE = /<input[^>]*type=["']?(?:password|hidden)["']?[^>]*>/i;
+const SENSITIVE_ATTR_RE = /\b(?:value|data-secret|data-token)=["'][^"']*["']/gi;
+const SCRIPT_BLOCK_RE = /<script[\s\S]*?<\/script>/gi;
+const INLINE_HANDLER_RE = /\son[a-z]+=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
+
+export function sanitizeElementHtml(raw: string): string {
+  let clean = raw
+    .replace(SCRIPT_BLOCK_RE, "")
+    .replace(INLINE_HANDLER_RE, "");
+  if (SENSITIVE_TAG_RE.test(clean)) {
+    clean = clean.replace(SENSITIVE_ATTR_RE, 'value="[redacted]"');
+  }
+  return clean.slice(0, 400);
+}
+
+export function sanitizeDomAnchor(input: unknown): DomAnchor | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const raw = input as Record<string, unknown>;
+  if (typeof raw.selector !== "string" || typeof raw.route !== "string" || typeof raw.tagName !== "string") {
+    return undefined;
+  }
+
+  const vp = (raw.viewport ?? {}) as Record<string, unknown>;
+  const scroll = (raw.scrollOffset ?? {}) as Record<string, unknown>;
+  const box = (raw.boundingBox ?? {}) as Record<string, unknown>;
+  const stylesRaw = (raw.computedStyles ?? {}) as Record<string, unknown>;
+
+  const computedStyles: Record<string, string> = {};
+  for (const [k, v] of Object.entries(stylesRaw).slice(0, 16)) {
+    if (typeof v === "string") computedStyles[k.slice(0, 40)] = v.slice(0, 120);
+  }
+
+  const fallbackSelectors = Array.isArray(raw.fallbackSelectors)
+    ? raw.fallbackSelectors.filter((s): s is string => typeof s === "string").slice(0, 5)
+    : [];
+
+  const cropDataUrl =
+    typeof raw.cropDataUrl === "string" && raw.cropDataUrl.startsWith("data:image/png;base64,") && raw.cropDataUrl.length < 2_000_000
+      ? raw.cropDataUrl
+      : undefined;
+
+  return {
+    url: typeof raw.url === "string" ? raw.url.slice(0, 500) : raw.route.slice(0, 300),
+    route: raw.route.slice(0, 300),
+    viewport: {
+      width: Number(vp.width) || 0,
+      height: Number(vp.height) || 0,
+      devicePixelRatio: Number(vp.devicePixelRatio) || 1,
+    },
+    scrollOffset: {
+      x: Number(scroll.x) || 0,
+      y: Number(scroll.y) || 0,
+    },
+    selector: raw.selector.slice(0, 300),
+    fallbackSelectors,
+    tagName: raw.tagName.slice(0, 40).toLowerCase(),
+    role: typeof raw.role === "string" ? raw.role.slice(0, 40) : undefined,
+    accessibleName: typeof raw.accessibleName === "string" ? raw.accessibleName.slice(0, 120) : undefined,
+    textSnippet: typeof raw.textSnippet === "string" ? raw.textSnippet.slice(0, 120) : undefined,
+    testId: typeof raw.testId === "string" ? raw.testId.slice(0, 120) : undefined,
+    componentHint: typeof raw.componentHint === "string" ? raw.componentHint.slice(0, 200) : undefined,
+    boundingBox: {
+      x: Number(box.x) || 0,
+      y: Number(box.y) || 0,
+      width: Number(box.width) || 0,
+      height: Number(box.height) || 0,
+    },
+    computedStyles,
+    elementHtml: typeof raw.elementHtml === "string" ? sanitizeElementHtml(raw.elementHtml) : "",
+    cropDataUrl,
+  };
+}

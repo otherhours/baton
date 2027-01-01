@@ -1,0 +1,136 @@
+import { esc } from "../markdown.js";
+
+export function renderWalkthrough(root, state, ctx) {
+  if (!state) return;
+  const { summary, deltaFromPrevious, roundNumber, annotations, resolutions } = state;
+
+  let deltaHtml = "";
+  if (deltaFromPrevious) {
+    const changedFiles = deltaFromPrevious.filesChangedSinceLastRound.filter(
+      (f) => f.status !== "unchanged",
+    );
+    deltaHtml = `
+      <div class="delta-strip">
+        <div>
+          <strong>Since Round ${deltaFromPrevious.fromRound}:</strong>
+          ${deltaFromPrevious.resolvedCount} fixed ·
+          ${deltaFromPrevious.disputedCount} disputed ·
+          ${deltaFromPrevious.reopenedCount} re-opened ·
+          ${changedFiles.length} file${changedFiles.length === 1 ? "" : "s"} changed
+        </div>
+        <button type="button" class="ghost" data-show-round-diff="1">View Round Delta in Diff</button>
+      </div>`;
+  }
+
+  const sourceBadge =
+    summary.source === "agent"
+      ? `<span class="chip accepted">Agent walkthrough</span>`
+      : `<span class="chip">Derived from git diff</span>`;
+
+  const headlineHtml = `
+    <div class="headline-card">
+      <div class="chip-row">
+        <span class="pill">Round ${roundNumber}</span>
+        ${sourceBadge}
+        ${state.resolvedBaseRef ? `<span class="pill">Base: <code>${esc(state.resolvedBaseRef)}</code></span>` : ""}
+      </div>
+      <h1>${esc(summary.headline)}</h1>
+      ${summary.nextAction ? `<p style="margin:4px 0 0;font-size:13px;color:var(--muted)"><strong>Focus:</strong> ${esc(summary.nextAction)}</p>` : ""}
+    </div>`;
+
+  const changesHtml =
+    summary.changes.length === 0
+      ? `<p class="empty">No change entries yet. Attach <code>--summary &lt;file.json|.md&gt;</code> or make git edits to populate the walkthrough.</p>`
+      : summary.changes
+          .map((ch) => {
+            const filesHtml = ch.files
+              .map(
+                (f) =>
+                  `<button type="button" class="chip" data-jump-file="${esc(f.path)}"><code>${esc(f.path)}${f.lines ? `:${esc(f.lines)}` : ""}</code></button>`,
+              )
+              .join("");
+            const verifyHtml = ch.verification
+              .map(
+                (v) =>
+                  `<span class="chip ${esc(v.status)}" title="${esc(v.ref ?? "")}">${esc(v.kind)}: ${esc(v.label)} (${esc(v.status)})</span>`,
+              )
+              .join("");
+            const composerHere =
+              ctx.activeComposer &&
+              ctx.activeComposer.surface === "walkthrough" &&
+              ctx.activeComposer.target === ch.id
+                ? ctx.renderComposer(ctx.activeComposer)
+                : "";
+
+            return `
+              <article class="change-card" data-change-id="${esc(ch.id)}">
+                <div class="change-head">
+                  <div class="change-title">${esc(ch.title)}</div>
+                  <button type="button" class="ghost" data-walkthrough-comment="${esc(ch.id)}" data-walkthrough-label="${esc(ch.title)}">Comment</button>
+                </div>
+                ${ch.intent ? `<p class="change-intent">${esc(ch.intent)}</p>` : ""}
+                <div class="chip-row">${filesHtml}${verifyHtml}</div>
+                ${ch.uncertainty ? `<div class="uncertainty-box"><strong>Check carefully:</strong> ${esc(ch.uncertainty)}</div>` : ""}
+                ${composerHere}
+              </article>`;
+          })
+          .join("");
+
+  const risksHtml =
+    summary.risks.length > 0
+      ? `
+        <div class="change-card">
+          <div class="change-title">Risks &amp; caveats</div>
+          <ul class="risk-list">
+            ${summary.risks.map((r) => `<li>${esc(r)}</li>`).join("")}
+          </ul>
+        </div>`
+      : "";
+
+  const resolutionList = Object.values(resolutions ?? {});
+  let resolutionsHtml = "";
+  if (resolutionList.length > 0) {
+    const annById = new Map(annotations.map((a) => [a.id, a]));
+    resolutionsHtml = `
+      <div style="margin-top:16px">
+        <h2 style="font-size:15px;margin:0 0 8px">Agent responses to prior feedback</h2>
+        ${resolutionList
+          .map((res) => {
+            const ann = annById.get(res.annotationId);
+            if (!ann) return "";
+            const isAccepted = ann.status === "accepted";
+            const isReopened = ann.status === "reopened";
+            return `
+              <div class="change-card" data-walkthrough-ann="${esc(ann.id)}">
+                <div class="change-head">
+                  <div>
+                    <span class="surface-tag">${esc(ann.surface)}</span>
+                    <strong>${esc(ann.target)}</strong> · ${esc(ann.anchor)}
+                    <span class="chip ${esc(res.verdict)}">${esc(res.verdict)}</span>
+                  </div>
+                  <div class="btn-row">
+                    ${
+                      !isAccepted
+                        ? `<button type="button" class="ghost" data-ann-status="accepted" data-ann-id="${esc(ann.id)}">Accept fix</button>`
+                        : `<span class="chip accepted">Accepted</span>`
+                    }
+                    ${
+                      !isReopened
+                        ? `<button type="button" class="ghost" data-ann-status="reopened" data-ann-id="${esc(ann.id)}">Re-open</button>`
+                        : `<span class="chip reopened">Re-opened</span>`
+                    }
+                  </div>
+                </div>
+                <p style="margin:4px 0;font-size:12.5px;color:var(--muted)">Your note: ${esc(ann.comment)}</p>
+                <div class="resolution-box ${esc(res.verdict)}">
+                  ${esc(res.explanation)}
+                  ${res.evidence ? `<div style="margin-top:4px;font-family:var(--mono);font-size:11px;color:var(--muted)">${esc(res.evidence.kind)}: ${esc(res.evidence.ref)}${res.evidence.note ? ` — ${esc(res.evidence.note)}` : ""}</div>` : ""}
+                </div>
+              </div>`;
+          })
+          .join("")}
+      </div>`;
+  }
+
+  root.innerHTML = deltaHtml + headlineHtml + changesHtml + risksHtml + resolutionsHtml;
+}

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>diffy — Review Cockpit</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <!--__DIFFY_BOOT__-->
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-name">diffy</span>
+      <select id="session-switcher" class="compact-select" aria-label="Active session" hidden></select>
+      <select id="round-switcher" class="compact-select" aria-label="Review round" hidden></select>
+      <span class="pill"><span id="sse-dot" class="dot"></span><span id="sse-label">Connecting</span></span>
+      <span class="pill" id="phase-pill">Waiting</span>
+      <span class="pill" id="stats-pill">0 annotations · 0 answers</span>
+    </div>
+    <div class="header-actions">
+      <button type="button" id="toggle-output">Agent Output</button>
+      <button type="button" id="reset-btn">Reset</button>
+      <button type="button" id="close-server-btn">Close Server</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel main-panel">
+      <nav class="tabs" aria-label="Review surfaces">
+        <button type="button" class="tab active" data-tab="walkthrough">Walkthrough</button>
+        <button type="button" class="tab" data-tab="visual">Visual &amp; Live App</button>
+        <button type="button" class="tab" data-tab="plan">Plan &amp; Questions</button>
+        <button type="button" class="tab" data-tab="diff">Diff Preview</button>
+        <button type="button" class="tab" data-tab="diagram" id="diagram-tab-btn" hidden>Diagram</button>
+      </nav>
+
+      <div id="history-banner" class="history-banner" hidden></div>
+
+      <div id="tab-walkthrough" class="surface-body"></div>
+      <div id="tab-visual" class="surface-body" hidden></div>
+      <div id="tab-plan" class="surface-body" hidden></div>
+      <div id="tab-diff" class="surface-body" hidden></div>
+      <div id="tab-diagram" class="surface-body" hidden></div>
+    </section>
+
+    <aside class="panel tray">
+      <div class="tray-head">
+        <span>Unified Review Tray</span>
+        <span id="ann-count" class="pill">0</span>
+      </div>
+
+      <div class="tray-filters">
+        <button type="button" class="chip active" data-tray-filter="all">All</button>
+        <button type="button" class="chip" data-tray-filter="open">Open</button>
+        <button type="button" class="chip" data-tray-filter="resolved">Resolved</button>
+      </div>
+
+      <div class="tray-scroll">
+        <div id="decision-banner"></div>
+        <div id="annotations-root"></div>
+        <div id="output-root" hidden></div>
+      </div>
+
+      <div class="tray-foot">
+        <textarea id="summary-notes" class="tray-notes" placeholder="Optional overall note (guidance when approving, context when requesting changes)..."></textarea>
+        <div class="btn-row">
+          <button type="button" class="approve" data-decision="approved">Approve</button>
+          <button type="button" class="primary" data-decision="annotated">Send Feedback</button>
+          <button type="button" data-decision="dismissed">Dismiss</button>
+        </div>
+        <div class="shortcut-hint">Shortcuts: <code>j</code>/<code>k</code> jump · <code>n</code>/<code>p</code> files · <code>Esc</code> cancel</div>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

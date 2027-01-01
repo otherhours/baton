@@ -1,0 +1,14 @@
+{
+  "resolutions": [
+    {
+      "annotationId": "replace-with-round-1-id",
+      "verdict": "fixed",
+      "explanation": "Darkened badge background to #15803d for stronger text contrast.",
+      "evidence": {
+        "kind": "visual",
+        "ref": "examples/card-after.svg",
+        "note": "Badge fill changed from #16a34a to #15803d"
+      }
+    }
+  ]
+}

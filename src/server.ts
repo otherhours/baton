@@ -1,0 +1,1531 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { computeRoundFileDeltas, hashPatch, loadDiff, type LoadedDiff } from "./git.ts";
+import { parsePlan } from "./parsePlan.ts";
+import {
+  formatAgentPrompt,
+  VALID_ANNOTATION_STATUSES,
+  VALID_DECISIONS,
+  VALID_SURFACES,
+  VALID_VERDICTS,
+  type AnnotationResolution,
+  type AnnotationStatus,
+  type DecisionKind,
+  type DiagramArtifact,
+  type ReviewAnnotation,
+  type ReviewAnswer,
+  type ReviewDecision,
+  type ReviewRound,
+  type ReviewSessionSnapshot,
+  type ReviewSummary,
+  type ReviewSurface,
+  type RoundDelta,
+  type RoundListItem,
+  type SessionEvent,
+  type SessionListItem,
+  type SessionPhase,
+  type VisualArtifact,
+} from "./protocol.ts";
+import { buildInspectorSnippetUrl, ProxyManager } from "./proxy.ts";
+import {
+  confinePath,
+  defaultSessionIdForRepo,
+  extractRequestToken,
+  generateToken,
+  isAllowedOrigin,
+  isLoopbackHttpUrl,
+  isSafeHttpUrl,
+  removeRuntimeFileIfOwned,
+  resolveDataDir,
+  sanitizeDomAnchor,
+  sanitizeSessionId,
+  timingSafeTokenEqual,
+  writeRuntimeFile,
+} from "./security.ts";
+import {
+  ALLOWED_IMAGE_MIME,
+  MAX_ASSET_BYTES,
+  SessionStore,
+  type StoredSessionRecord,
+} from "./store.ts";
+import {
+  deriveSummaryFromDiff,
+  loadResolutionsFile,
+  loadSummaryFile,
+  normalizeResolutions,
+  normalizeSummary,
+  type ResolutionInput,
+} from "./summary.ts";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const repoDir = resolve(__dirname, "..");
+const publicDir = join(repoDir, "public");
+
+const STATIC_MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml; charset=utf-8",
+  ".png": "image/png",
+};
+
+export interface ServerOptions {
+  port?: number;
+  dataDir?: string;
+  repoRoot?: string;
+  planPath?: string | null;
+  diagramPath?: string | null;
+  baseRef?: string;
+  beforePath?: string;
+  afterPath?: string;
+  appUrl?: string;
+  insecureLocalhost?: boolean;
+  liveMode?: "iframe" | "tab" | "snippet";
+  summaryPath?: string;
+  resolutionsPath?: string;
+  sessionId?: string;
+  idleMinutes?: number;
+  once?: boolean;
+  token?: string;
+}
+
+export interface RunningReviewServer {
+  url: string;
+  port: number;
+  token: string;
+  dataDir: string;
+  defaultSessionId: string;
+  getSnapshot: (sessionId?: string) => Promise<ReviewSessionSnapshot>;
+  waitForDecision: (sessionId?: string) => Promise<ReviewDecision>;
+  close: () => Promise<void>;
+}
+
+interface SessionContext {
+  record: StoredSessionRecord;
+  explicitBaseRef?: string;
+  requestedBaseRef: string;
+  beforeFile?: string;
+  afterFile?: string;
+  beforeAssetName?: string;
+  afterAssetName?: string;
+  beforeHash?: string;
+  afterHash?: string;
+  beforeLabel?: string;
+  afterLabel?: string;
+  appUrl?: string;
+  insecureLocalhost: boolean;
+  liveMode: "iframe" | "tab" | "snippet";
+  proxyUrl?: string;
+  proxyError?: string;
+  summaryOverride: ReviewSummary | null;
+  phase: SessionPhase;
+  lastDecision: ReviewDecision | null;
+  sseClients: Set<ServerResponse>;
+  waiters: Set<(decision: ReviewDecision) => void>;
+  idleTimer?: NodeJS.Timeout;
+  currentDelta: RoundDelta | null;
+  lastDiff: LoadedDiff | null;
+}
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  corsOrigin?: string,
+): void {
+  const headers: Record<string, string> = {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  };
+  if (corsOrigin) {
+    headers["access-control-allow-origin"] = corsOrigin;
+    headers["vary"] = "Origin";
+  }
+  res.writeHead(status, headers);
+  res.end(JSON.stringify(body));
+}
+
+async function readJsonBody<T>(req: IncomingMessage, maxBytes = 4 * 1024 * 1024): Promise<T> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      throw new Error(`Request body exceeds ${maxBytes} bytes`);
+    }
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  return (text ? JSON.parse(text) : {}) as T;
+}
+
+function hashText(text: string): string {
+  return hashPatch(text).slice(0, 16);
+}
+
+function nextPhaseFor(decision: ReviewDecision): SessionPhase {
+  if (decision.decision === "dismissed") return "dismissed";
+  if (
+    decision.decision === "annotated" ||
+    decision.reopenedAnnotationIds.length > 0 ||
+    decision.openAnnotations.length > 0
+  ) {
+    return "working";
+  }
+  return "approved";
+}
+
+function mapVerdictToStatus(verdict: AnnotationResolution["verdict"]): AnnotationStatus {
+  if (verdict === "fixed") return "addressed";
+  if (verdict === "disputed") return "disputed";
+  if (verdict === "deferred") return "deferred";
+  return "open";
+}
+
+function parseSessionRoute(pathname: string): { sessionId: string; rest: string } | null {
+  const m = pathname.match(/^\/api\/sessions\/([^/]+)(\/.*)?$/);
+  if (!m) return null;
+  return {
+    sessionId: decodeURIComponent(m[1]),
+    rest: m[2] ?? "",
+  };
+}
+
+export async function startReviewServer(
+  options: ServerOptions = {},
+): Promise<RunningReviewServer> {
+  const requestedPort = options.port ?? 4310;
+  const dataDir = options.dataDir ? resolve(options.dataDir) : resolveDataDir();
+  const store = new SessionStore(dataDir);
+  const proxyManager = new ProxyManager();
+  const token = options.token ?? generateToken();
+  const once = Boolean(options.once);
+  const idleMinutes = options.idleMinutes && options.idleMinutes > 0 ? options.idleMinutes : 0;
+
+  const sessions = new Map<string, SessionContext>();
+  let lastActiveSessionId = options.sessionId
+    ? sanitizeSessionId(options.sessionId)
+    : defaultSessionIdForRepo(resolve(options.repoRoot ?? process.cwd()));
+
+  let activePort = requestedPort;
+  let serverClosing = false;
+
+  function allowedOriginsSet(): Set<string> {
+    const origins = proxyManager.getAllowedOrigins();
+    origins.add(`http://127.0.0.1:${activePort}`);
+    origins.add(`http://localhost:${activePort}`);
+    return origins;
+  }
+
+  function matchingCorsOrigin(req: IncomingMessage): string | undefined {
+    const origin = req.headers.origin;
+    if (typeof origin !== "string" || !origin) return undefined;
+    return allowedOriginsSet().has(origin) ? origin : undefined;
+  }
+
+  function verifyAuth(req: IncomingMessage, url: URL, requireToken: boolean): {
+    ok: boolean;
+    status: number;
+    error?: string;
+  } {
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    if (!isAllowedOrigin(origin, allowedOriginsSet())) {
+      return { ok: false, status: 403, error: `Disallowed Origin: ${origin}` };
+    }
+    if (requireToken) {
+      const provided = extractRequestToken(req, url);
+      if (!provided || !timingSafeTokenEqual(token, provided)) {
+        return { ok: false, status: 403, error: "Invalid or missing X-Diffy-Token" };
+      }
+    }
+    return { ok: true, status: 200 };
+  }
+
+  function getOrCreateContext(sessionId: string, repoRootHint?: string): SessionContext {
+    const safeId = sanitizeSessionId(sessionId);
+    const existing = sessions.get(safeId);
+    if (existing) return existing;
+
+    const stored = store.loadSession(safeId);
+    const repoRoot = resolve(repoRootHint ?? stored?.repoRoot ?? process.cwd());
+    const record: StoredSessionRecord = stored ?? {
+      sessionId: safeId,
+      repoRoot,
+      planPath: null,
+      diagramPath: null,
+      baseRef: "auto",
+      currentRound: 1,
+      draft: { sessionId: safeId, annotations: [], answers: {}, notes: "" },
+      annotations: [],
+      resolutions: {},
+      updatedAt: new Date().toISOString(),
+    };
+    if (repoRootHint) {
+      record.repoRoot = resolve(repoRootHint);
+    }
+
+    const ctx: SessionContext = {
+      record,
+      explicitBaseRef: record.explicitBaseRef,
+      requestedBaseRef: record.baseRef || "auto",
+      appUrl: record.appUrl,
+      insecureLocalhost: false,
+      liveMode: "iframe",
+      summaryOverride: null,
+      phase: "reviewing",
+      lastDecision: null,
+      sseClients: new Set(),
+      waiters: new Set(),
+      currentDelta: null,
+      lastDiff: null,
+    };
+    sessions.set(safeId, ctx);
+    lastActiveSessionId = safeId;
+    return ctx;
+  }
+
+  function touchIdleTimer(ctx: SessionContext): void {
+    if (!idleMinutes) return;
+    if (ctx.idleTimer) clearTimeout(ctx.idleTimer);
+    ctx.idleTimer = setTimeout(() => {
+      void closeSession(ctx.record.sessionId);
+    }, idleMinutes * 60_000);
+    ctx.idleTimer.unref?.();
+  }
+
+  function buildSessionList(): SessionListItem[] {
+    const out: SessionListItem[] = [];
+    for (const ctx of sessions.values()) {
+      const openAnnotationCount = ctx.record.annotations.filter(
+        (a) => a.status !== "accepted" && a.status !== "addressed" && a.status !== "deferred",
+      ).length;
+      out.push({
+        sessionId: ctx.record.sessionId,
+        repoRoot: ctx.record.repoRoot,
+        label: basename(ctx.record.repoRoot) || ctx.record.sessionId,
+        roundNumber: ctx.record.currentRound,
+        phase: ctx.phase,
+        openAnnotationCount,
+        updatedAt: ctx.record.updatedAt,
+        url: `http://localhost:${activePort}/s/${encodeURIComponent(ctx.record.sessionId)}`,
+      });
+    }
+    out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return out;
+  }
+
+  function broadcast(ctx: SessionContext, event: SessionEvent): void {
+    const payload = `data: ${JSON.stringify(event)}\n\n`;
+    for (const client of ctx.sseClients) {
+      if (!client.writableEnded) {
+        client.write(payload);
+      }
+    }
+  }
+
+  function broadcastSessionsChanged(): void {
+    const activeSessions = buildSessionList();
+    for (const ctx of sessions.values()) {
+      broadcast(ctx, { type: "sessions_changed", activeSessions });
+    }
+  }
+
+  function loadPlanContent(ctx: SessionContext): { markdown: string; error?: string } {
+    if (!ctx.record.planPath) return { markdown: "" };
+    try {
+      const fullPath = confinePath(ctx.record.repoRoot, ctx.record.planPath);
+      if (!existsSync(fullPath)) {
+        return {
+          markdown: `# Missing plan\n\nCould not find \`${ctx.record.planPath}\` in \`${ctx.record.repoRoot}\`.`,
+        };
+      }
+      return { markdown: readFileSync(fullPath, "utf8") };
+    } catch {
+      const fullPath = resolve(ctx.record.repoRoot, ctx.record.planPath);
+      if (!existsSync(fullPath)) {
+        return {
+          markdown: `# Missing plan\n\nCould not find \`${ctx.record.planPath}\`.`,
+        };
+      }
+      return { markdown: readFileSync(fullPath, "utf8") };
+    }
+  }
+
+  function loadDiagramArtifact(ctx: SessionContext): DiagramArtifact | null {
+    if (!ctx.record.diagramPath) return null;
+    const fullPath = resolve(ctx.record.repoRoot, ctx.record.diagramPath);
+    if (!existsSync(fullPath)) {
+      return { path: ctx.record.diagramPath, content: `// Diagram file not found: ${ctx.record.diagramPath}` };
+    }
+    return { path: ctx.record.diagramPath, content: readFileSync(fullPath, "utf8") };
+  }
+
+  function buildVisualArtifact(ctx: SessionContext): VisualArtifact | null {
+    if (!ctx.beforeAssetName && !ctx.afterAssetName && !ctx.appUrl) return null;
+    const baseAssetUrl = `/api/sessions/${encodeURIComponent(ctx.record.sessionId)}/asset`;
+    const snippetUrl = ctx.appUrl
+      ? buildInspectorSnippetUrl(
+          activePort,
+          ctx.record.sessionId,
+          token,
+          isSafeHttpUrl(ctx.appUrl) ? new URL(ctx.appUrl).origin : undefined,
+        )
+      : undefined;
+    return {
+      label: ctx.afterLabel ?? ctx.beforeLabel ?? ctx.appUrl ?? "visual",
+      beforeUrl: ctx.beforeAssetName
+        ? `${baseAssetUrl}?file=${encodeURIComponent(ctx.beforeAssetName)}`
+        : undefined,
+      afterUrl: ctx.afterAssetName
+        ? `${baseAssetUrl}?file=${encodeURIComponent(ctx.afterAssetName)}`
+        : undefined,
+      beforeHash: ctx.beforeHash,
+      afterHash: ctx.afterHash,
+      appUrl: ctx.appUrl,
+      proxyUrl: ctx.proxyUrl,
+      proxyError: ctx.proxyError,
+      snippetUrl,
+      liveMode: ctx.liveMode,
+    };
+  }
+
+  function resolveQuestionImages(ctx: SessionContext, questions: ReturnType<typeof parsePlan>["questions"]): void {
+    const assetBase = `/api/sessions/${encodeURIComponent(ctx.record.sessionId)}/asset`;
+    const resolveOne = (src: string): string | undefined => {
+      if (/^https?:\/\//i.test(src)) return src;
+      if (src.startsWith("/")) return undefined;
+      try {
+        const candidate = confinePath(ctx.record.repoRoot, src);
+        if (existsSync(candidate) && ALLOWED_IMAGE_MIME[extname(candidate).toLowerCase()]) {
+          return `${assetBase}?ref=${encodeURIComponent(src)}`;
+        }
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    };
+
+    for (const q of questions) {
+      for (const img of q.images) {
+        img.resolvedUrl = resolveOne(img.src);
+      }
+      for (const choice of q.choices) {
+        if (!choice.images) continue;
+        for (const img of choice.images) {
+          img.resolvedUrl = resolveOne(img.src);
+        }
+      }
+    }
+  }
+
+  async function ensureVisualProxy(ctx: SessionContext): Promise<void> {
+    if (!ctx.appUrl) {
+      ctx.proxyUrl = undefined;
+      ctx.proxyError = undefined;
+      return;
+    }
+    if (!isLoopbackHttpUrl(ctx.appUrl)) {
+      ctx.proxyUrl = undefined;
+      ctx.proxyError = "Live-app DOM proxy only runs for loopback URLs (localhost / 127.0.0.1 / [::1]).";
+      return;
+    }
+    try {
+      const proxy = await proxyManager.ensureProxy({
+        sessionId: ctx.record.sessionId,
+        targetUrl: ctx.appUrl,
+        diffyPort: activePort,
+        token,
+        insecureLocalhost: ctx.insecureLocalhost,
+      });
+      ctx.proxyUrl = proxy.proxyUrl;
+      ctx.proxyError = undefined;
+    } catch (err) {
+      ctx.proxyUrl = undefined;
+      ctx.proxyError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  function listRoundItems(ctx: SessionContext): RoundListItem[] {
+    return store.listRounds(ctx.record.sessionId).map((r) => ({
+      roundNumber: r.roundNumber,
+      startedAt: r.startedAt,
+      submittedAt: r.submittedAt,
+      decision: r.decision,
+      headline: r.summary.headline,
+      fileCount: r.deltaFromPrevious?.filesChangedSinceLastRound.filter((f) => f.status !== "unchanged").length ?? 0,
+      resolutionCount: r.resolutions.length,
+    }));
+  }
+
+  function applyResolutionsInternal(
+    ctx: SessionContext,
+    items: ResolutionInput[],
+  ): { applied: AnnotationResolution[]; unknownIds: string[] } {
+    const byId = new Map(ctx.record.annotations.map((a) => [a.id, a]));
+    const applied: AnnotationResolution[] = [];
+    const unknownIds: string[] = [];
+    const now = new Date().toISOString();
+
+    for (const item of items) {
+      const target = byId.get(item.annotationId);
+      if (!target) {
+        unknownIds.push(item.annotationId);
+        continue;
+      }
+      const resObj: AnnotationResolution = {
+        annotationId: item.annotationId,
+        verdict: item.verdict,
+        explanation: item.explanation,
+        evidence: item.evidence,
+        resolvedInRound: ctx.record.currentRound,
+        updatedAt: now,
+      };
+      ctx.record.resolutions[item.annotationId] = resObj;
+      target.status = mapVerdictToStatus(item.verdict);
+      target.updatedAt = now;
+      applied.push(resObj);
+      broadcast(ctx, { type: "resolution_updated", resolution: resObj, annotation: target });
+    }
+    if (applied.length > 0) {
+      store.saveSession(ctx.record);
+    }
+    return { applied, unknownIds };
+  }
+
+  function applySessionOptions(
+    ctx: SessionContext,
+    body: {
+      repoRoot?: string;
+      planPath?: string | null;
+      diagramPath?: string | null;
+      baseRef?: string | null;
+      beforePath?: string | null;
+      afterPath?: string | null;
+      appUrl?: string | null;
+      insecureLocalhost?: boolean;
+      liveMode?: "iframe" | "tab" | "snippet";
+      summary?: ReviewSummary | null;
+      resolutions?: ResolutionInput[];
+      clearDraft?: boolean;
+      startNewRound?: boolean;
+    },
+  ): { startedNewRound: boolean; resolutionWarnings: string[] } {
+    const resolutionWarnings: string[] = [];
+    const hasExistingRound = store.loadRound(ctx.record.sessionId, ctx.record.currentRound) !== null;
+    const shouldAdvanceRound = Boolean(
+      body.startNewRound ||
+        (hasExistingRound && ctx.phase !== "reviewing" && !body.clearDraft),
+    );
+
+    if (body.repoRoot?.trim()) {
+      ctx.record.repoRoot = resolve(body.repoRoot.trim());
+    }
+    if (body.planPath !== undefined) {
+      ctx.record.planPath = body.planPath?.trim() || null;
+    }
+    if (body.diagramPath !== undefined) {
+      ctx.record.diagramPath = body.diagramPath?.trim() || null;
+    }
+    if (body.baseRef !== undefined) {
+      ctx.explicitBaseRef = body.baseRef?.trim() || undefined;
+      ctx.requestedBaseRef = ctx.explicitBaseRef ?? "auto";
+      ctx.record.explicitBaseRef = ctx.explicitBaseRef;
+      ctx.record.baseRef = ctx.requestedBaseRef;
+    }
+    if (body.beforePath !== undefined) {
+      if (body.beforePath?.trim()) {
+        const full = resolve(ctx.record.repoRoot, body.beforePath.trim());
+        const asset = store.ingestAsset(ctx.record.sessionId, full);
+        ctx.beforeFile = full;
+        ctx.beforeAssetName = asset.fileName;
+        ctx.beforeHash = asset.hash;
+        ctx.beforeLabel = body.beforePath.trim();
+      } else {
+        ctx.beforeFile = undefined;
+        ctx.beforeAssetName = undefined;
+        ctx.beforeHash = undefined;
+        ctx.beforeLabel = undefined;
+      }
+    }
+    if (body.afterPath !== undefined) {
+      if (body.afterPath?.trim()) {
+        const full = resolve(ctx.record.repoRoot, body.afterPath.trim());
+        const asset = store.ingestAsset(ctx.record.sessionId, full);
+        ctx.afterFile = full;
+        ctx.afterAssetName = asset.fileName;
+        ctx.afterHash = asset.hash;
+        ctx.afterLabel = body.afterPath.trim();
+      } else {
+        ctx.afterFile = undefined;
+        ctx.afterAssetName = undefined;
+        ctx.afterHash = undefined;
+        ctx.afterLabel = undefined;
+      }
+    }
+    if (body.appUrl !== undefined) {
+      ctx.appUrl = isSafeHttpUrl(body.appUrl ?? undefined) ? body.appUrl!.trim() : undefined;
+      ctx.record.appUrl = ctx.appUrl;
+    }
+    if (body.insecureLocalhost !== undefined) {
+      ctx.insecureLocalhost = Boolean(body.insecureLocalhost);
+    }
+    if (body.liveMode === "iframe" || body.liveMode === "tab" || body.liveMode === "snippet") {
+      ctx.liveMode = body.liveMode;
+    }
+    if (body.summary !== undefined) {
+      ctx.summaryOverride = body.summary;
+    }
+
+    if (body.clearDraft) {
+      ctx.record.annotations = [];
+      ctx.record.resolutions = {};
+      ctx.record.draft = {
+        sessionId: ctx.record.sessionId,
+        annotations: [],
+        answers: {},
+        notes: "",
+      };
+      ctx.record.currentRound = 1;
+      ctx.currentDelta = null;
+      ctx.lastDecision = null;
+    } else if (shouldAdvanceRound) {
+      ctx.record.currentRound += 1;
+      ctx.record.draft.notes = "";
+    }
+
+    if (body.resolutions && body.resolutions.length > 0) {
+      const { unknownIds } = applyResolutionsInternal(ctx, body.resolutions);
+      if (unknownIds.length > 0) {
+        resolutionWarnings.push(
+          `Ignored unknown annotation ID(s): ${unknownIds.join(", ")}`,
+        );
+      }
+    }
+
+    ctx.phase = "reviewing";
+    lastActiveSessionId = ctx.record.sessionId;
+    store.saveSession(ctx.record);
+    touchIdleTimer(ctx);
+    return { startedNewRound: shouldAdvanceRound, resolutionWarnings };
+  }
+
+  async function buildSnapshot(
+    ctx: SessionContext,
+    roundOverride?: number,
+  ): Promise<ReviewSessionSnapshot> {
+    const planLoaded = loadPlanContent(ctx);
+    const parsedPlan = parsePlan(planLoaded.markdown);
+    resolveQuestionImages(ctx, parsedPlan.questions);
+    const diagram = loadDiagramArtifact(ctx);
+    const diff = await loadDiff(ctx.record.repoRoot, ctx.explicitBaseRef);
+    ctx.lastDiff = diff;
+    const visual = buildVisualArtifact(ctx);
+
+    const summary =
+      ctx.summaryOverride ??
+      deriveSummaryFromDiff(diff.files, diff.resolvedBaseRef, parsedPlan.questions, visual);
+
+    // Compute delta against the immediately preceding round if it exists.
+    let deltaFromPrevious: RoundDelta | null = null;
+    const prevRoundNum = ctx.record.currentRound - 1;
+    if (prevRoundNum >= 1) {
+      const prevRound = store.loadRound(ctx.record.sessionId, prevRoundNum);
+      if (prevRound) {
+        const prevPatch = store.loadRoundPatch(ctx.record.sessionId, prevRoundNum);
+        const filesChangedSinceLastRound = computeRoundFileDeltas(prevPatch, diff.files);
+        const roundResolutions = Object.values(ctx.record.resolutions).filter(
+          (r) => r.resolvedInRound === ctx.record.currentRound,
+        );
+        const carriedOver = ctx.record.annotations.filter(
+          (a) =>
+            a.roundCreated < ctx.record.currentRound &&
+            a.status !== "accepted" &&
+            a.status !== "deferred",
+        );
+        deltaFromPrevious = {
+          fromRound: prevRoundNum,
+          filesChangedSinceLastRound,
+          resolvedCount: roundResolutions.filter((r) => r.verdict === "fixed").length,
+          disputedCount: roundResolutions.filter((r) => r.verdict === "disputed").length,
+          reopenedCount: ctx.record.annotations.filter((a) => a.status === "reopened").length,
+          newAnnotationCount: ctx.record.annotations.filter(
+            (a) => a.roundCreated === ctx.record.currentRound,
+          ).length,
+          carriedOverAnnotationIds: carriedOver.map((a) => a.id),
+          previousPatchTruncated: prevRound.patchTruncated,
+        };
+        ctx.currentDelta = deltaFromPrevious;
+      }
+    }
+
+    // Persist current round metadata + patch snapshot so subsequent rounds can diff against it.
+    const existingRound = store.loadRound(ctx.record.sessionId, ctx.record.currentRound);
+    const roundRecord: ReviewRound = {
+      roundNumber: ctx.record.currentRound,
+      startedAt: existingRound?.startedAt ?? new Date().toISOString(),
+      submittedAt: existingRound?.submittedAt,
+      baseRef: ctx.requestedBaseRef,
+      resolvedBaseRef: diff.resolvedBaseRef,
+      summary,
+      planPath: ctx.record.planPath,
+      planHash: planLoaded.markdown ? hashText(planLoaded.markdown) : undefined,
+      diffPatchHash: diff.patchHash,
+      visual,
+      diagram,
+      decision: existingRound?.decision,
+      notes: existingRound?.notes,
+      resolutions: Object.values(ctx.record.resolutions).filter(
+        (r) => r.resolvedInRound === ctx.record.currentRound,
+      ),
+      deltaFromPrevious: deltaFromPrevious ?? undefined,
+    };
+    store.saveRound(ctx.record.sessionId, roundRecord, diff.rawPatch);
+
+    if (roundOverride && roundOverride !== ctx.record.currentRound) {
+      const historical = store.loadRound(ctx.record.sessionId, roundOverride);
+      if (historical) {
+        return {
+          schemaVersion: 2,
+          sessionId: ctx.record.sessionId,
+          repoRoot: ctx.record.repoRoot,
+          roundNumber: historical.roundNumber,
+          rounds: listRoundItems(ctx),
+          summary: historical.summary,
+          deltaFromPrevious: historical.deltaFromPrevious ?? null,
+          planPath: historical.planPath,
+          planMarkdown: planLoaded.markdown,
+          parseWarnings: parsedPlan.warnings,
+          questions: parsedPlan.questions,
+          diagram: historical.diagram,
+          baseRef: historical.baseRef,
+          resolvedBaseRef: historical.resolvedBaseRef,
+          diffFiles: diff.files,
+          visual: historical.visual,
+          annotations: ctx.record.annotations.filter((a) => a.roundCreated <= historical.roundNumber),
+          resolutions: ctx.record.resolutions,
+          answers: ctx.record.draft.answers,
+          notes: historical.notes ?? "",
+          phase: ctx.phase,
+          lastDecision: ctx.lastDecision,
+          activeSessions: buildSessionList(),
+          updatedAt: ctx.record.updatedAt,
+        };
+      }
+    }
+
+    return {
+      schemaVersion: 2,
+      sessionId: ctx.record.sessionId,
+      repoRoot: ctx.record.repoRoot,
+      roundNumber: ctx.record.currentRound,
+      rounds: listRoundItems(ctx),
+      summary,
+      deltaFromPrevious,
+      planPath: ctx.record.planPath,
+      planMarkdown: planLoaded.markdown,
+      parseWarnings: parsedPlan.warnings,
+      questions: parsedPlan.questions,
+      diagram,
+      baseRef: ctx.requestedBaseRef,
+      resolvedBaseRef: diff.resolvedBaseRef,
+      diffFallbackReason: diff.diffFallbackReason,
+      diffError: diff.diffError,
+      diffFiles: diff.files,
+      visual,
+      annotations: ctx.record.annotations,
+      resolutions: ctx.record.resolutions,
+      answers: ctx.record.draft.answers,
+      notes: ctx.record.draft.notes,
+      phase: ctx.phase,
+      lastDecision: ctx.lastDecision,
+      activeSessions: buildSessionList(),
+      updatedAt: ctx.record.updatedAt,
+    };
+  }
+
+  async function closeSession(sessionId: string): Promise<boolean> {
+    const ctx = sessions.get(sessionId);
+    if (!ctx) return false;
+    if (ctx.idleTimer) clearTimeout(ctx.idleTimer);
+    broadcast(ctx, { type: "closed", sessionId });
+    for (const client of ctx.sseClients) client.end();
+    ctx.sseClients.clear();
+    for (const notify of [...ctx.waiters]) {
+      notify({
+        schemaVersion: 2,
+        sessionId,
+        roundNumber: ctx.record.currentRound,
+        decision: "dismissed",
+        notes: "Session closed",
+        annotations: ctx.record.annotations,
+        openAnnotations: ctx.record.annotations.filter((a) => a.status !== "accepted"),
+        acceptedAnnotationIds: [],
+        reopenedAnnotationIds: [],
+        answers: Object.values(ctx.record.draft.answers),
+        agentPrompt: "Review session closed without a decision. Do not start any edits.",
+        submittedAt: new Date().toISOString(),
+      });
+    }
+    ctx.waiters.clear();
+    sessions.delete(sessionId);
+    await proxyManager.closeSessionProxies(sessionId);
+    if (lastActiveSessionId === sessionId) {
+      lastActiveSessionId = sessions.keys().next().value ?? "";
+    }
+    broadcastSessionsChanged();
+    return true;
+  }
+
+  async function closeAllAndShutdown(): Promise<void> {
+    if (serverClosing) return;
+    serverClosing = true;
+    for (const id of [...sessions.keys()]) {
+      await closeSession(id);
+    }
+    await proxyManager.closeAll();
+    removeRuntimeFileIfOwned(dataDir, activePort, process.pid);
+    server.closeAllConnections?.();
+    await new Promise<void>((resolveClose) => {
+      server.close(() => resolveClose());
+    });
+  }
+
+  function serveIndexHtml(res: ServerResponse, sessionId?: string): void {
+    const indexPath = join(publicDir, "index.html");
+    let html = readFileSync(indexPath, "utf8");
+    const targetSession = sessionId || lastActiveSessionId;
+    const bootJson = JSON.stringify({
+      token,
+      sessionId: targetSession,
+      port: activePort,
+    }).replace(/</g, "\\u003c");
+    const scriptTag = `<script>window.__DIFFY_BOOT__ = ${bootJson};</script>`;
+    html = html.replace("<!--__DIFFY_BOOT__-->", scriptTag);
+    res.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+    });
+    res.end(html);
+  }
+
+  function serveStaticPublic(res: ServerResponse, relPath: string, corsOrigin?: string): boolean {
+    try {
+      const fullPath = confinePath(publicDir, relPath.replace(/^\/+/, ""));
+      if (!existsSync(fullPath) || !statSync(fullPath).isFile()) return false;
+      const ext = extname(fullPath).toLowerCase();
+      const mime = STATIC_MIME[ext];
+      if (!mime) return false;
+      const headers: Record<string, string> = {
+        "content-type": mime,
+        "cache-control": "no-store",
+      };
+      if (corsOrigin) {
+        headers["access-control-allow-origin"] = corsOrigin;
+        headers["vary"] = "Origin";
+      }
+      res.writeHead(200, headers);
+      res.end(readFileSync(fullPath));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function handleSessionApi(
+    ctx: SessionContext,
+    method: string,
+    rest: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    corsOrigin?: string,
+  ): Promise<void> {
+    if (method === "GET" && (rest === "" || rest === "/")) {
+      const roundParam = url.searchParams.get("round");
+      const roundNum = roundParam ? Number.parseInt(roundParam, 10) : undefined;
+      sendJson(res, 200, await buildSnapshot(ctx, roundNum), corsOrigin);
+      return;
+    }
+
+    if (method === "GET" && rest === "/events") {
+      const auth = verifyAuth(req, url, false);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error }, corsOrigin);
+        return;
+      }
+      const headers: Record<string, string> = {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+      };
+      if (corsOrigin) {
+        headers["access-control-allow-origin"] = corsOrigin;
+        headers["vary"] = "Origin";
+      }
+      res.writeHead(200, headers);
+      const snap = await buildSnapshot(ctx);
+      res.write(`data: ${JSON.stringify({ type: "snapshot", session: snap })}\n\n`);
+      ctx.sseClients.add(res);
+      req.on("close", () => {
+        ctx.sseClients.delete(res);
+      });
+      return;
+    }
+
+    if (method === "GET" && rest === "/asset") {
+      const file = url.searchParams.get("file");
+      if (file) {
+        const asset = store.readAsset(ctx.record.sessionId, file);
+        if (!asset) {
+          sendJson(res, 404, { error: "Asset not found" }, corsOrigin);
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": asset.contentType,
+          "cache-control": "no-store",
+        });
+        res.end(asset.bytes);
+        return;
+      }
+
+      const ref = url.searchParams.get("ref");
+      if (ref) {
+        try {
+          const full = confinePath(ctx.record.repoRoot, ref);
+          const ext = extname(full).toLowerCase();
+          const contentType = ALLOWED_IMAGE_MIME[ext];
+          if (!contentType || !existsSync(full) || statSync(full).size > MAX_ASSET_BYTES) {
+            sendJson(res, 404, { error: "Referenced image not found or disallowed" }, corsOrigin);
+            return;
+          }
+          res.writeHead(200, {
+            "content-type": contentType,
+            "cache-control": "no-store",
+          });
+          res.end(readFileSync(full));
+        } catch {
+          sendJson(res, 403, { error: "Invalid asset reference" }, corsOrigin);
+        }
+        return;
+      }
+
+      const kind = url.searchParams.get("kind");
+      const assetName =
+        kind === "before"
+          ? ctx.beforeAssetName
+          : kind === "after"
+            ? ctx.afterAssetName
+            : undefined;
+      if (!assetName) {
+        sendJson(res, 404, { error: "Visual asset not configured" }, corsOrigin);
+        return;
+      }
+      const asset = store.readAsset(ctx.record.sessionId, assetName);
+      if (!asset) {
+        sendJson(res, 404, { error: "Visual asset missing" }, corsOrigin);
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": asset.contentType,
+        "cache-control": "no-store",
+      });
+      res.end(asset.bytes);
+      return;
+    }
+
+    if (method === "GET" && rest.startsWith("/rounds/")) {
+      const roundNum = Number.parseInt(rest.slice("/rounds/".length), 10);
+      const round = store.loadRound(ctx.record.sessionId, roundNum);
+      if (!round) {
+        sendJson(res, 404, { error: "Round not found" }, corsOrigin);
+        return;
+      }
+      sendJson(res, 200, {
+        round,
+        patch: store.loadRoundPatch(ctx.record.sessionId, roundNum),
+      }, corsOrigin);
+      return;
+    }
+
+    if (method === "GET" && rest === "/wait") {
+      const auth = verifyAuth(req, url, true);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error }, corsOrigin);
+        return;
+      }
+      let settled = false;
+      const finish = (decision: ReviewDecision) => {
+        if (settled) return;
+        settled = true;
+        ctx.waiters.delete(finish);
+        sendJson(res, 200, decision, corsOrigin);
+      };
+      ctx.waiters.add(finish);
+      res.on("close", () => {
+        if (!settled && !res.writableEnded) {
+          settled = true;
+          ctx.waiters.delete(finish);
+        }
+      });
+      return;
+    }
+
+    // All mutating session endpoints require Origin + token checks.
+    const auth = verifyAuth(req, url, true);
+    if (!auth.ok) {
+      sendJson(res, auth.status, { error: auth.error }, corsOrigin);
+      return;
+    }
+
+    if (method === "POST" && (rest === "" || rest === "/" || rest === "/rounds")) {
+      const body = await readJsonBody<{
+        repoRoot?: string;
+        planPath?: string | null;
+        diagramPath?: string | null;
+        baseRef?: string | null;
+        beforePath?: string | null;
+        afterPath?: string | null;
+        appUrl?: string | null;
+        insecureLocalhost?: boolean;
+        liveMode?: "iframe" | "tab" | "snippet";
+        summary?: ReviewSummary | null;
+        resolutions?: ResolutionInput[];
+        clearDraft?: boolean;
+        startNewRound?: boolean;
+      }>(req);
+
+      if (body.summary) {
+        body.summary = normalizeSummary(body.summary);
+      }
+      if (body.resolutions) {
+        body.resolutions = normalizeResolutions(body.resolutions);
+      }
+
+      const { startedNewRound, resolutionWarnings } = applySessionOptions(ctx, body);
+      await ensureVisualProxy(ctx);
+      const snap = await buildSnapshot(ctx);
+      broadcast(ctx, { type: startedNewRound ? "round_updated" : "session_updated", session: snap });
+      broadcastSessionsChanged();
+      sendJson(res, 200, { ...snap, resolutionWarnings }, corsOrigin);
+      return;
+    }
+
+    if (method === "POST" && rest === "/annotations") {
+      const body = await readJsonBody<{
+        surface?: ReviewSurface;
+        target?: string;
+        anchor?: string;
+        side?: "old" | "new";
+        xPct?: number;
+        yPct?: number;
+        dom?: unknown;
+        comment?: string;
+        source?: "ide-adapter" | "webview" | "inspector" | "agent";
+      }>(req);
+
+      if (
+        !body.surface ||
+        !VALID_SURFACES.has(body.surface) ||
+        !body.target?.trim() ||
+        !body.anchor?.trim() ||
+        !body.comment?.trim()
+      ) {
+        sendJson(
+          res,
+          400,
+          { error: "Required: surface (diff|plan|diagram|dom|walkthrough), target, anchor, comment" },
+          corsOrigin,
+        );
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const annotation: ReviewAnnotation = {
+        id: randomUUID().slice(0, 8),
+        roundCreated: ctx.record.currentRound,
+        surface: body.surface,
+        target: body.target.trim().slice(0, 400),
+        anchor: body.anchor.trim().slice(0, 300),
+        side: body.side,
+        xPct: typeof body.xPct === "number" ? body.xPct : undefined,
+        yPct: typeof body.yPct === "number" ? body.yPct : undefined,
+        dom: sanitizeDomAnchor(body.dom),
+        comment: body.comment.trim().slice(0, 4000),
+        source: body.source ?? "webview",
+        status: "open",
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      ctx.record.annotations.push(annotation);
+      ctx.record.draft.annotations = ctx.record.annotations;
+      store.saveSession(ctx.record);
+      touchIdleTimer(ctx);
+      broadcast(ctx, { type: "annotation_added", annotation });
+      broadcastSessionsChanged();
+      sendJson(res, 201, annotation, corsOrigin);
+      return;
+    }
+
+    if (method === "PATCH" && rest.startsWith("/annotations/")) {
+      const id = decodeURIComponent(rest.slice("/annotations/".length));
+      const ann = ctx.record.annotations.find((item) => item.id === id);
+      if (!ann) {
+        sendJson(res, 404, { error: "Annotation not found" }, corsOrigin);
+        return;
+      }
+      const body = await readJsonBody<{ comment?: string; status?: AnnotationStatus }>(req);
+      if (typeof body.comment === "string" && body.comment.trim()) {
+        ann.comment = body.comment.trim().slice(0, 4000);
+      }
+      if (body.status && VALID_ANNOTATION_STATUSES.has(body.status)) {
+        ann.status = body.status;
+      }
+      ann.updatedAt = new Date().toISOString();
+      ctx.record.draft.annotations = ctx.record.annotations;
+      store.saveSession(ctx.record);
+      broadcast(ctx, { type: "annotation_updated", annotation: ann });
+      broadcastSessionsChanged();
+      sendJson(res, 200, ann, corsOrigin);
+      return;
+    }
+
+    if (method === "DELETE" && rest.startsWith("/annotations/")) {
+      const id = decodeURIComponent(rest.slice("/annotations/".length));
+      const beforeCount = ctx.record.annotations.length;
+      ctx.record.annotations = ctx.record.annotations.filter((item) => item.id !== id);
+      if (ctx.record.annotations.length === beforeCount) {
+        sendJson(res, 404, { error: "Annotation not found" }, corsOrigin);
+        return;
+      }
+      delete ctx.record.resolutions[id];
+      ctx.record.draft.annotations = ctx.record.annotations;
+      store.saveSession(ctx.record);
+      broadcast(ctx, { type: "annotation_removed", id });
+      broadcastSessionsChanged();
+      sendJson(res, 200, { deleted: id }, corsOrigin);
+      return;
+    }
+
+    if (method === "POST" && rest === "/resolutions") {
+      const body = await readJsonBody<unknown>(req);
+      const items = normalizeResolutions(body);
+      const result = applyResolutionsInternal(ctx, items);
+      sendJson(res, 200, result, corsOrigin);
+      return;
+    }
+
+    if (method === "POST" && rest === "/focus") {
+      const body = await readJsonBody<{ id?: string; surface?: ReviewSurface; route?: string }>(req);
+      if (!body.id) {
+        sendJson(res, 400, { error: "Required: id" }, corsOrigin);
+        return;
+      }
+      broadcast(ctx, {
+        type: "focus_annotation",
+        id: body.id,
+        surface: body.surface,
+        route: body.route,
+      });
+      sendJson(res, 200, { ok: true }, corsOrigin);
+      return;
+    }
+
+    if (method === "POST" && rest === "/answers") {
+      const body = await readJsonBody<{
+        questionId?: string;
+        selected?: string[];
+        text?: string;
+        note?: string;
+      }>(req);
+      if (!body.questionId?.trim() || (!Array.isArray(body.selected) && typeof body.text !== "string")) {
+        sendJson(res, 400, { error: "Required: questionId and selected[] or text" }, corsOrigin);
+        return;
+      }
+      const answer: ReviewAnswer = {
+        questionId: body.questionId.trim(),
+        selected: Array.isArray(body.selected) ? body.selected.map(String) : [],
+        text: typeof body.text === "string" && body.text.trim() ? body.text.trim() : undefined,
+        note: typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined,
+        updatedAt: new Date().toISOString(),
+      };
+      ctx.record.draft.answers[answer.questionId] = answer;
+      store.saveSession(ctx.record);
+      broadcast(ctx, { type: "answer_updated", answer });
+      sendJson(res, 200, answer, corsOrigin);
+      return;
+    }
+
+    if (method === "POST" && rest === "/submit") {
+      const body = await readJsonBody<{ decision?: DecisionKind; notes?: string }>(req);
+      if (!body.decision || !VALID_DECISIONS.has(body.decision)) {
+        sendJson(res, 400, { error: "Required: decision (approved|annotated|dismissed)" }, corsOrigin);
+        return;
+      }
+
+      const planLoaded = loadPlanContent(ctx);
+      const parsedPlan = parsePlan(planLoaded.markdown);
+      const answers = Object.values(ctx.record.draft.answers);
+      const notes = body.notes?.trim() || undefined;
+      ctx.record.draft.notes = notes ?? "";
+
+      const acceptedAnnotationIds = ctx.record.annotations
+        .filter((a) => a.status === "accepted")
+        .map((a) => a.id);
+      const reopenedAnnotationIds = ctx.record.annotations
+        .filter((a) => a.status === "reopened")
+        .map((a) => a.id);
+      const openAnnotations = ctx.record.annotations.filter(
+        (a) => a.status === "open" || a.status === "reopened",
+      );
+
+      const decision: ReviewDecision = {
+        schemaVersion: 2,
+        sessionId: ctx.record.sessionId,
+        roundNumber: ctx.record.currentRound,
+        decision: body.decision,
+        notes,
+        annotations: [...ctx.record.annotations],
+        openAnnotations,
+        acceptedAnnotationIds,
+        reopenedAnnotationIds,
+        answers,
+        agentPrompt: formatAgentPrompt(
+          body.decision,
+          ctx.record.annotations,
+          answers,
+          parsedPlan.questions,
+          notes,
+          {
+            roundNumber: ctx.record.currentRound,
+            resolutions: ctx.record.resolutions,
+            acceptedAnnotationIds,
+            reopenedAnnotationIds,
+          },
+        ),
+        submittedAt: new Date().toISOString(),
+      };
+
+      const round = store.loadRound(ctx.record.sessionId, ctx.record.currentRound);
+      if (round) {
+        round.submittedAt = decision.submittedAt;
+        round.decision = decision.decision;
+        round.notes = decision.notes;
+        store.saveRound(ctx.record.sessionId, round);
+      }
+
+      ctx.lastDecision = decision;
+      ctx.phase = nextPhaseFor(decision);
+      store.saveSession(ctx.record);
+      broadcast(ctx, { type: "submitted", decision, phase: ctx.phase });
+      broadcastSessionsChanged();
+
+      if (!once) {
+        console.log(`\n=== ReviewDecision Submitted (${ctx.record.sessionId} round ${decision.roundNumber}) ===`);
+        console.log(JSON.stringify(decision, null, 2));
+      }
+
+      sendJson(res, 200, decision, corsOrigin);
+
+      for (const notify of [...ctx.waiters]) {
+        notify(decision);
+      }
+      ctx.waiters.clear();
+      return;
+    }
+
+    if (method === "POST" && rest === "/reset") {
+      ctx.record.annotations = [];
+      ctx.record.resolutions = {};
+      ctx.record.draft = {
+        sessionId: ctx.record.sessionId,
+        annotations: [],
+        answers: {},
+        notes: "",
+      };
+      ctx.lastDecision = null;
+      ctx.phase = "reviewing";
+      store.saveSession(ctx.record);
+      const session = await buildSnapshot(ctx);
+      broadcast(ctx, { type: "reset", session });
+      broadcastSessionsChanged();
+      sendJson(res, 200, session, corsOrigin);
+      return;
+    }
+
+    if (method === "POST" && rest === "/close") {
+      sendJson(res, 200, { ok: true, closed: ctx.record.sessionId }, corsOrigin);
+      setImmediate(() => void closeSession(ctx.record.sessionId));
+      return;
+    }
+
+    sendJson(res, 404, { error: "Not found" }, corsOrigin);
+  }
+
+  // Initialize initial session context (never forcing examples/plan-bulk-actions.md!).
+  const initialCtx = getOrCreateContext(lastActiveSessionId, options.repoRoot);
+  if (
+    options.repoRoot ||
+    options.planPath !== undefined ||
+    options.diagramPath !== undefined ||
+    options.baseRef ||
+    options.beforePath ||
+    options.afterPath ||
+    options.appUrl ||
+    options.summaryPath ||
+    options.resolutionsPath
+  ) {
+    applySessionOptions(initialCtx, {
+      repoRoot: options.repoRoot,
+      planPath: options.planPath,
+      diagramPath: options.diagramPath,
+      baseRef: options.baseRef,
+      beforePath: options.beforePath,
+      afterPath: options.afterPath,
+      appUrl: options.appUrl,
+      insecureLocalhost: options.insecureLocalhost,
+      liveMode: options.liveMode,
+      summary: options.summaryPath
+        ? loadSummaryFile(initialCtx.record.repoRoot, options.summaryPath)
+        : undefined,
+      resolutions: options.resolutionsPath
+        ? loadResolutionsFile(initialCtx.record.repoRoot, options.resolutionsPath)
+        : undefined,
+    });
+  }
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", `http://127.0.0.1:${activePort}`);
+    const method = req.method ?? "GET";
+    const corsOrigin = matchingCorsOrigin(req);
+
+    try {
+      if (method === "OPTIONS") {
+        if (!corsOrigin) {
+          res.writeHead(403);
+          res.end();
+          return;
+        }
+        res.writeHead(204, {
+          "access-control-allow-origin": corsOrigin,
+          "access-control-allow-methods": "GET, POST, PATCH, DELETE, OPTIONS",
+          "access-control-allow-headers": "content-type, x-diffy-token",
+          "access-control-max-age": "600",
+          vary: "Origin",
+        });
+        res.end();
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/") {
+        serveIndexHtml(res);
+        return;
+      }
+
+      if (method === "GET" && url.pathname.startsWith("/s/")) {
+        const sid = decodeURIComponent(url.pathname.slice(3).split("/")[0] || "");
+        try {
+          sanitizeSessionId(sid);
+          serveIndexHtml(res, sid);
+        } catch {
+          sendJson(res, 400, { error: "Invalid session id" });
+        }
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/health") {
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            app: "diffy",
+            version: 2,
+            port: activePort,
+            sessionCount: sessions.size,
+            sessionId: lastActiveSessionId || undefined,
+            phase: sessions.get(lastActiveSessionId)?.phase ?? "reviewing",
+          },
+          corsOrigin,
+        );
+        return;
+      }
+
+      if (method === "GET" && url.pathname === "/api/sessions") {
+        sendJson(res, 200, { sessions: buildSessionList() }, corsOrigin);
+        return;
+      }
+
+      if (method === "POST" && url.pathname === "/api/shutdown") {
+        const auth = verifyAuth(req, url, true);
+        if (!auth.ok) {
+          sendJson(res, auth.status, { error: auth.error }, corsOrigin);
+          return;
+        }
+        sendJson(res, 200, { ok: true, closing: true }, corsOrigin);
+        setImmediate(async () => {
+          await closeAllAndShutdown();
+          if (!once) process.exit(0);
+        });
+        return;
+      }
+
+      const sessionRoute = parseSessionRoute(url.pathname);
+      if (sessionRoute) {
+        let safeId: string;
+        try {
+          safeId = sanitizeSessionId(sessionRoute.sessionId);
+        } catch (err) {
+          sendJson(res, 400, { error: err instanceof Error ? err.message : "Invalid session id" }, corsOrigin);
+          return;
+        }
+        const ctx = getOrCreateContext(safeId);
+        await handleSessionApi(ctx, method, sessionRoute.rest, req, res, url, corsOrigin);
+        return;
+      }
+
+      // Legacy single-session aliases mapped onto the most recently active session.
+      const legacyMap: Record<string, string> = {
+        "/api/session": "",
+        "/api/events": "/events",
+        "/api/wait": "/wait",
+        "/api/asset": "/asset",
+        "/api/annotations": "/annotations",
+        "/api/answers": "/answers",
+        "/api/submit": "/submit",
+        "/api/reset": "/reset",
+        "/api/resolutions": "/resolutions",
+        "/api/focus": "/focus",
+      };
+      if (url.pathname in legacyMap) {
+        const ctx = getOrCreateContext(lastActiveSessionId || defaultSessionIdForRepo(process.cwd()));
+        await handleSessionApi(ctx, method, legacyMap[url.pathname], req, res, url, corsOrigin);
+        return;
+      }
+      if (url.pathname.startsWith("/api/annotations/")) {
+        const ctx = getOrCreateContext(lastActiveSessionId || defaultSessionIdForRepo(process.cwd()));
+        await handleSessionApi(
+          ctx,
+          method,
+          `/annotations/${url.pathname.slice("/api/annotations/".length)}`,
+          req,
+          res,
+          url,
+          corsOrigin,
+        );
+        return;
+      }
+
+      if (method === "GET" && serveStaticPublic(res, url.pathname, corsOrigin)) {
+        return;
+      }
+
+      sendJson(res, 404, { error: "Not found" }, corsOrigin);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Internal server error";
+      const status = msg.startsWith("Invalid session id") || msg.startsWith("Path escapes") ? 400 : 500;
+      sendJson(res, status, { error: msg }, corsOrigin);
+    }
+  });
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(requestedPort, "127.0.0.1", () => {
+      server.removeListener("error", rejectListen);
+      resolveListen();
+    });
+  });
+
+  const addr = server.address() as AddressInfo;
+  activePort = addr.port;
+  await ensureVisualProxy(initialCtx);
+
+  writeRuntimeFile(dataDir, {
+    app: "diffy",
+    pid: process.pid,
+    port: activePort,
+    token,
+    startedAt: new Date().toISOString(),
+  });
+
+  const liveUrl = `http://localhost:${activePort}`;
+
+  const cleanExit = () => {
+    removeRuntimeFileIfOwned(dataDir, activePort, process.pid);
+  };
+  process.once("exit", cleanExit);
+  if (!once) {
+    process.once("SIGINT", () => void closeAllAndShutdown().then(() => process.exit(0)));
+    process.once("SIGTERM", () => void closeAllAndShutdown().then(() => process.exit(0)));
+  }
+
+  return {
+    url: liveUrl,
+    port: activePort,
+    token,
+    dataDir,
+    defaultSessionId: initialCtx.record.sessionId,
+    getSnapshot: async (sid?: string) => buildSnapshot(getOrCreateContext(sid ?? lastActiveSessionId)),
+    waitForDecision: (sid?: string) =>
+      new Promise<ReviewDecision>((resolvePromise) => {
+        const ctx = getOrCreateContext(sid ?? lastActiveSessionId);
+        ctx.waiters.add(resolvePromise);
+      }),
+    close: async () => {
+      process.off("exit", cleanExit);
+      await closeAllAndShutdown();
+    },
+  };
+}
+
+function isDirectEntry(metaUrl: string): boolean {
+  if (!process.argv[1]) return false;
+  return fileURLToPath(metaUrl) === resolve(process.argv[1]);
+}
+
+if (isDirectEntry(import.meta.url)) {
+  const args = process.argv.slice(2);
+  const readFlag = (name: string): string | undefined => {
+    const idx = args.indexOf(name);
+    if (idx !== -1 && args[idx + 1] && !args[idx + 1].startsWith("--")) {
+      return args[idx + 1];
+    }
+    return undefined;
+  };
+  const port = Number.parseInt(readFlag("--port") ?? "4310", 10);
+  const idleRaw = readFlag("--idle-minutes");
+  const running = await startReviewServer({
+    port,
+    dataDir: readFlag("--data-dir"),
+    repoRoot: readFlag("--repo"),
+    planPath: readFlag("--plan") ?? null,
+    diagramPath: readFlag("--diagram") ?? null,
+    baseRef: readFlag("--base"),
+    beforePath: readFlag("--before"),
+    afterPath: readFlag("--after"),
+    appUrl: readFlag("--url"),
+    insecureLocalhost: args.includes("--insecure-localhost"),
+    summaryPath: readFlag("--summary"),
+    resolutionsPath: readFlag("--resolutions"),
+    sessionId: readFlag("--session"),
+    idleMinutes: idleRaw ? Number.parseInt(idleRaw, 10) : 0,
+    once: false,
+  });
+
+  const snap = await running.getSnapshot();
+  console.log(`diffy server listening at ${running.url}/s/${encodeURIComponent(running.defaultSessionId)}`);
+  console.log(
+    `Session: ${snap.sessionId} | Round: ${snap.roundNumber} | Base: ${snap.resolvedBaseRef ?? snap.baseRef} | Diff files: ${snap.diffFiles.length}`,
+  );
+  if (snap.diffFallbackReason) console.log(`Diff note: ${snap.diffFallbackReason}`);
+  if (snap.diffError) console.log(`Diff error: ${snap.diffError}`);
+  if (snap.visual?.proxyUrl) console.log(`Live-app proxy: ${snap.visual.proxyUrl}`);
+  if (snap.visual?.proxyError) console.log(`Live-app proxy note: ${snap.visual.proxyError}`);
+}
