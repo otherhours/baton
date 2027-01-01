@@ -1,4 +1,4 @@
-import { esc, inlineMd, renderMarkdown } from "../markdown.js";
+import { esc, inlineMd, renderMarkdown, safeHref } from "../markdown.js";
 
 function renderQuestionCard(q, answer, readOnly, sessionId) {
   const selected = answer ? answer.selected : q.defaultSelected ?? [];
@@ -8,7 +8,7 @@ function renderQuestionCard(q, answer, readOnly, sessionId) {
 
   const imagesHtml = (q.images ?? [])
     .map((img) => {
-      const src = img.resolvedUrl || img.src;
+      const src = safeHref(img.resolvedUrl || img.src, sessionId);
       if (!src) return "";
       return `<img src="${esc(src)}" alt="${esc(img.alt)}" style="max-width:100%;border-radius:6px;margin:6px 0;border:1px solid var(--border)" />`;
     })
@@ -24,7 +24,7 @@ function renderQuestionCard(q, answer, readOnly, sessionId) {
         const isSelected = selected.includes(choice.label);
         const choiceImgs = (choice.images ?? [])
           .map((img) => {
-            const src = img.resolvedUrl || img.src;
+            const src = safeHref(img.resolvedUrl || img.src, sessionId);
             return src
               ? `<br><img src="${esc(src)}" alt="${esc(img.alt)}" style="max-width:260px;border-radius:6px;margin-top:6px;border:1px solid var(--border)" />`
               : "";
