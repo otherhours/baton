@@ -1,10 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
 import { extname, resolve } from "node:path";
 import {
+  isOpenStatus,
   VALID_VERDICTS,
   type AnnotationResolution,
   type DiffFile,
   type PlanQuestion,
+  type ReviewAnnotation,
   type ReviewSummary,
   type ReviewVerification,
   type VisualArtifact,
@@ -361,4 +363,14 @@ export function loadResolutionsFile(repoRoot: string, resolutionsPath: string): 
   }
   const raw = JSON.parse(readFileSync(fullPath, "utf8"));
   return normalizeResolutions(raw);
+}
+
+export function findMissingResolutionIds(
+  annotations: ReviewAnnotation[],
+  currentRound: number,
+  providedIds: Set<string>,
+): string[] {
+  return annotations
+    .filter((a) => a.roundCreated < currentRound && isOpenStatus(a.status) && !providedIds.has(a.id))
+    .map((a) => a.id);
 }

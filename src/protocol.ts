@@ -50,6 +50,8 @@ export interface DomAnchor {
   tagName: string;
   role?: string;
   accessibleName?: string;
+  ariaAttributes?: Record<string, string>;
+  tabIndex?: number;
   textSnippet?: string;
   testId?: string;
   componentHint?: string;
@@ -66,6 +68,10 @@ export interface ReviewAnnotation {
   target: string;
   anchor: string;
   side?: "old" | "new";
+  diffLineStart?: number;
+  diffLineEnd?: number;
+  diffLineText?: string;
+  clientId?: string;
   xPct?: number;
   yPct?: number;
   dom?: DomAnchor;
@@ -117,6 +123,7 @@ export interface VisualArtifact {
   appUrl?: string;
   proxyUrl?: string;
   proxyError?: string;
+  authCookieWarning?: boolean;
   snippetUrl?: string;
   liveMode?: "iframe" | "tab" | "snippet";
 }
@@ -260,6 +267,7 @@ export interface ReviewSessionSnapshot {
   resolvedBaseRef: string | null;
   diffFallbackReason?: string;
   diffError?: string;
+  untrackedTruncated?: boolean;
   diffFiles: DiffFile[];
   visual: VisualArtifact | null;
   annotations: ReviewAnnotation[];
@@ -334,6 +342,14 @@ export function formatDomDetails(dom: DomAnchor): string[] {
   }
   if (dom.accessibleName || dom.role) {
     lines.push(`A11y: ${dom.role ?? dom.tagName}${dom.accessibleName ? ` "${dom.accessibleName}"` : ""}`);
+  }
+  if (dom.ariaAttributes && Object.keys(dom.ariaAttributes).length > 0) {
+    lines.push(
+      `ARIA: ${Object.entries(dom.ariaAttributes).map(([k, v]) => `${k}=${v}`).join(", ")}`,
+    );
+  }
+  if (dom.tabIndex !== undefined) {
+    lines.push(`tabIndex: ${dom.tabIndex}`);
   }
   if (dom.textSnippet) {
     lines.push(`Text: "${dom.textSnippet}"`);

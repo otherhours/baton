@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>baton — Review Cockpit</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="stylesheet" href="/styles.css" />
   <!--__BATON_BOOT__-->
 </head>
@@ -18,28 +19,33 @@
       <span class="pill" id="stats-pill">0 annotations · 0 answers</span>
     </div>
     <div class="header-actions">
+      <button type="button" id="export-btn" title="Download standalone Markdown report">Export</button>
       <button type="button" id="toggle-output">Agent Output</button>
       <button type="button" id="reset-btn">Reset</button>
       <button type="button" id="close-session-btn">Close Session</button>
       <button type="button" id="close-server-btn">Close Server</button>
     </div>
   </header>
+  <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
   <main class="layout">
     <section class="panel main-panel">
-      <nav class="tabs" aria-label="Review surfaces">
-        <button type="button" class="tab active" data-tab="walkthrough">Walkthrough</button>
-        <button type="button" class="tab" data-tab="visual">Visual &amp; Live App</button>
-        <button type="button" class="tab" data-tab="plan">Plan &amp; Questions</button>
-        <button type="button" class="tab" data-tab="diff">Diff Preview</button>
+      <nav class="tabs" role="tablist" aria-label="Review surfaces">
+        <button type="button" role="tab" id="tabbtn-walkthrough" aria-selected="true" aria-controls="tab-walkthrough" class="tab active" data-tab="walkthrough">Walkthrough</button>
+        <button type="button" role="tab" id="tabbtn-visual" aria-selected="false" aria-controls="tab-visual" class="tab" data-tab="visual">Visual &amp; Live App</button>
+        <button type="button" role="tab" id="tabbtn-plan" aria-selected="false" aria-controls="tab-plan" class="tab" data-tab="plan">Plan &amp; Questions</button>
+        <button type="button" role="tab" id="tabbtn-diff" aria-selected="false" aria-controls="tab-diff" class="tab" data-tab="diff">Diff Preview</button>
       </nav>
 
       <div id="history-banner" class="history-banner" hidden></div>
 
-      <div id="tab-walkthrough" class="surface-body"></div>
-      <div id="tab-visual" class="surface-body" hidden>
+      <div id="tab-walkthrough" role="tabpanel" aria-labelledby="tabbtn-walkthrough" class="surface-body"></div>
+      <div id="tab-visual" role="tabpanel" aria-labelledby="tabbtn-visual" class="surface-body" hidden>
         <div id="visual-controls"></div>
         <div id="live-iframe-shell" hidden>
+          <div id="auth-cookie-banner" class="diff-notice" hidden>
+            Auth cookie warning: the app set a <code>__Secure-</code> or <code>__Host-</code> cookie over HTTP loopback. Login sessions may fail inside the proxy; use <strong>Snippet Fallback</strong> if needed.
+          </div>
           <div id="live-handshake-notice" class="diff-notice" hidden>
             The app has not sent the inspector handshake yet (some apps block framing or use a service worker).
             <button type="button" class="ghost" data-open-companion="1">Open in Companion Tab</button>
@@ -47,27 +53,36 @@
           <div class="visual-frame" style="margin-bottom:16px">
             <div class="visual-frame-head">
               <span id="live-iframe-label">Live App Proxy — click Inspect in bottom-right pill (Alt+Shift+C)</span>
-              <button type="button" class="ghost" data-reload-iframe="1">Reload</button>
+              <span class="btn-row">
+                <button type="button" class="ghost active" data-viewport="full" aria-pressed="true">Full</button>
+                <button type="button" class="ghost" data-viewport="1440" aria-pressed="false">1440</button>
+                <button type="button" class="ghost" data-viewport="768" aria-pressed="false">768</button>
+                <button type="button" class="ghost" data-viewport="375" aria-pressed="false">375</button>
+                <button type="button" class="ghost" data-reload-iframe="1">Reload</button>
+              </span>
             </div>
-            <iframe id="live-app-iframe" class="live-iframe" title="Live app preview"></iframe>
+            <div class="iframe-viewport-wrap" id="iframe-viewport-wrap">
+              <iframe id="live-app-iframe" class="live-iframe" title="Live app preview"></iframe>
+            </div>
           </div>
         </div>
         <div id="visual-static"></div>
       </div>
-      <div id="tab-plan" class="surface-body" hidden></div>
-      <div id="tab-diff" class="surface-body" hidden></div>
+      <div id="tab-plan" role="tabpanel" aria-labelledby="tabbtn-plan" class="surface-body" hidden></div>
+      <div id="tab-diff" role="tabpanel" aria-labelledby="tabbtn-diff" class="surface-body" hidden></div>
     </section>
 
-    <aside class="panel tray">
+    <aside class="panel tray" aria-label="Unified Review Tray">
       <div class="tray-head">
         <span>Unified Review Tray</span>
         <span id="ann-count" class="pill">0</span>
       </div>
 
-      <div class="tray-filters">
-        <button type="button" class="chip active" data-tray-filter="all">All</button>
-        <button type="button" class="chip" data-tray-filter="open">Open</button>
-        <button type="button" class="chip" data-tray-filter="resolved">Resolved</button>
+      <div class="tray-filters" role="group" aria-label="Filter annotations">
+        <button type="button" class="chip active" data-tray-filter="all" aria-pressed="true">All</button>
+        <button type="button" class="chip" data-tray-filter="open" aria-pressed="false">Open</button>
+        <button type="button" class="chip" data-tray-filter="triage" aria-pressed="false">Disputed / Deferred</button>
+        <button type="button" class="chip" data-tray-filter="resolved" aria-pressed="false">Resolved</button>
       </div>
 
       <div class="tray-scroll">

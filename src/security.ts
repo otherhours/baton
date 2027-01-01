@@ -82,6 +82,45 @@ export function confinePath(rootDir: string, candidate: string): string {
   return full;
 }
 
+export function confineRealPath(rootDir: string, candidate: string): string {
+  const rootResolved = resolve(rootDir);
+  const full = confinePath(rootResolved, candidate);
+  if (!existsSync(full)) return full;
+  const realRoot = existsSync(rootResolved) ? realpathSync(rootResolved) : rootResolved;
+  const realFull = realpathSync(full);
+  if (realFull !== realRoot && !realFull.startsWith(realRoot + sep)) {
+    throw new Error(`Path escapes allowed directory via symlink: ${candidate}`);
+  }
+  return realFull;
+}
+
+export function isAllowedHostHeader(hostHeader: string | undefined, expectedPort?: number): boolean {
+  if (!hostHeader) return true;
+  const raw = hostHeader.trim().toLowerCase();
+  if (!raw) return true;
+  let hostname = raw;
+  let port = "";
+  if (raw.startsWith("[")) {
+    const closeIdx = raw.indexOf("]");
+    if (closeIdx === -1) return false;
+    hostname = raw.slice(0, closeIdx + 1);
+    const rest = raw.slice(closeIdx + 1);
+    if (rest) {
+      if (!rest.startsWith(":")) return false;
+      port = rest.slice(1);
+    }
+  } else {
+    const colonIdx = raw.lastIndexOf(":");
+    if (colonIdx !== -1) {
+      hostname = raw.slice(0, colonIdx);
+      port = raw.slice(colonIdx + 1);
+    }
+  }
+  if (!isLoopbackHostname(hostname)) return false;
+  if (port && expectedPort !== undefined && Number(port) !== expectedPort) return false;
+  return true;
+}
+
 export function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.trim().toLowerCase();
   return LOOPBACK_HOSTS.has(normalized);
@@ -183,16 +222,19 @@ export function removeRuntimeFileIfOwned(dataDir: string, port: number, pid: num
 }
 
 const SENSITIVE_TAG_RE = /<input[^>]*type=["']?(?:password|hidden)["']?[^>]*>/i;
-const SENSITIVE_ATTR_RE = /\b(?:value|data-secret|data-token)=["'][^"']*["']/gi;
+const SENSITIVE_INPUT_VALUE_RE = /\bvalue=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
+const SENSITIVE_NAMED_ATTR_RE =
+  /\b(data-(?:secret|token|api-?key|auth|credential)|secret|token|api-?key)=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
 const SCRIPT_BLOCK_RE = /<script[\s\S]*?<\/script>/gi;
 const INLINE_HANDLER_RE = /\son[a-z]+=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
 
 export function sanitizeElementHtml(raw: string): string {
   let clean = raw
     .replace(SCRIPT_BLOCK_RE, "")
-    .replace(INLINE_HANDLER_RE, "");
+    .replace(INLINE_HANDLER_RE, "")
+    .replace(SENSITIVE_NAMED_ATTR_RE, '$1="[redacted]"');
   if (SENSITIVE_TAG_RE.test(clean)) {
-    clean = clean.replace(SENSITIVE_ATTR_RE, 'value="[redacted]"');
+    clean = clean.replace(SENSITIVE_INPUT_VALUE_RE, 'value="[redacted]"');
   }
   return clean.slice(0, 400);
 }
@@ -240,6 +282,16 @@ export function sanitizeDomAnchor(input: unknown): DomAnchor | undefined {
     tagName: raw.tagName.slice(0, 40).toLowerCase(),
     role: typeof raw.role === "string" ? raw.role.slice(0, 40) : undefined,
     accessibleName: typeof raw.accessibleName === "string" ? raw.accessibleName.slice(0, 120) : undefined,
+    ariaAttributes:
+      raw.ariaAttributes && typeof raw.ariaAttributes === "object"
+        ? Object.fromEntries(
+            Object.entries(raw.ariaAttributes as Record<string, unknown>)
+              .slice(0, 12)
+              .filter(([, v]) => typeof v === "string")
+              .map(([k, v]) => [k.slice(0, 40), String(v).slice(0, 80)]),
+          )
+        : undefined,
+    tabIndex: typeof raw.tabIndex === "number" && Number.isFinite(raw.tabIndex) ? raw.tabIndex : undefined,
     textSnippet: typeof raw.textSnippet === "string" ? raw.textSnippet.slice(0, 120) : undefined,
     testId: typeof raw.testId === "string" ? raw.testId.slice(0, 120) : undefined,
     componentHint: typeof raw.componentHint === "string" ? raw.componentHint.slice(0, 200) : undefined,

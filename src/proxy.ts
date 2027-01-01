@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import {
   createServer,
   request as httpRequest,
@@ -16,6 +17,9 @@ export interface ProxyStartOptions {
   batonPort: number;
   token: string;
   insecureLocalhost?: boolean;
+  caCertPath?: string;
+  proxyPort?: number;
+  onAuthCookieWarning?: () => void;
 }
 
 export interface RunningProxy {
@@ -26,6 +30,7 @@ export interface RunningProxy {
   proxyPort: number;
   proxyOrigin: string;
   proxyUrl: string;
+  hasAuthCookieWarning: () => boolean;
   close: () => Promise<void>;
 }
 
@@ -233,6 +238,7 @@ export async function startLoopbackProxy(
   const cleanHost = target.hostname.replace(/^\[|\]$/g, "");
   const isHttps = target.protocol === "https:";
   const targetPort = Number(target.port || (isHttps ? 443 : 80));
+  const caCert = isHttps && options.caCertPath ? readFileSync(options.caCertPath) : undefined;
   const batonOrigins = [
     `http://127.0.0.1:${options.batonPort}`,
     `http://localhost:${options.batonPort}`,
@@ -241,6 +247,7 @@ export async function startLoopbackProxy(
 
   let proxyPort = 0;
   let proxyOrigin = "";
+  let sawAuthCookieWarning = false;
 
   const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const reqUrl = req.url ?? "/";
@@ -285,7 +292,12 @@ export async function startLoopbackProxy(
         method: req.method,
         path: reqUrl,
         headers: outHeaders,
-        rejectUnauthorized: isHttps ? !options.insecureLocalhost : undefined,
+        ...(isHttps
+          ? {
+              rejectUnauthorized: !options.insecureLocalhost,
+              ...(caCert ? { ca: caCert } : {}),
+            }
+          : {}),
       },
       (upstreamRes) => {
         const status = upstreamRes.statusCode ?? 502;
@@ -309,7 +321,9 @@ export async function startLoopbackProxy(
               return rewritten.cookie;
             });
             if (hasPrefixCookie) {
+              sawAuthCookieWarning = true;
               respHeaders["x-baton-auth-cookie-warning"] = "1";
+              options.onAuthCookieWarning?.();
             }
             continue;
           }
@@ -438,6 +452,7 @@ export async function startLoopbackProxy(
             host: cleanHost,
             port: targetPort,
             ...(isIP(cleanHost) === 0 ? { servername: cleanHost } : {}),
+            ...(caCert ? { ca: caCert } : {}),
             rejectUnauthorized: !options.insecureLocalhost,
           },
           onConnect,
@@ -459,7 +474,7 @@ export async function startLoopbackProxy(
 
   await new Promise<void>((resolveListen, rejectListen) => {
     server.once("error", rejectListen);
-    server.listen(0, "127.0.0.1", () => {
+    server.listen(options.proxyPort ?? 0, "127.0.0.1", () => {
       server.removeListener("error", rejectListen);
       resolveListen();
     });
@@ -479,6 +494,7 @@ export async function startLoopbackProxy(
     proxyPort,
     proxyOrigin,
     proxyUrl: `${proxyOrigin}${initialPath}`,
+    hasAuthCookieWarning: () => sawAuthCookieWarning,
     close: async () => {
       for (const s of openSockets) {
         if (!s.destroyed) s.destroy();

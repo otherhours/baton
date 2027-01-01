@@ -18,6 +18,7 @@ export interface LoadedDiff {
   resolvedBaseRef: string | null;
   diffFallbackReason?: string;
   diffError?: string;
+  untrackedTruncated?: boolean;
   files: DiffFile[];
   rawPatch: string;
   patchHash: string;
@@ -64,7 +65,7 @@ export async function resolveDefaultBaseRef(repoRoot: string): Promise<string | 
   if (originHead.ok && originHead.stdout.trim()) {
     remoteCandidates.push(originHead.stdout.trim());
   }
-  remoteCandidates.push("origin/main", "origin/master");
+  remoteCandidates.push("origin/main", "origin/master", "upstream/main", "upstream/master");
 
   const candidates: string[] =
     currentBranch === "main" || currentBranch === "master"
@@ -97,7 +98,9 @@ function isLikelyBinaryFile(filePath: string): boolean {
   }
 }
 
-export async function collectUntrackedDiffs(repoRoot: string): Promise<string[]> {
+export async function collectUntrackedDiffs(
+  repoRoot: string,
+): Promise<{ chunks: string[]; truncated: boolean }> {
   const chunks: string[] = [];
   const untracked = await runGit(repoRoot, [
     "-c",
@@ -106,9 +109,11 @@ export async function collectUntrackedDiffs(repoRoot: string): Promise<string[]>
     "--others",
     "--exclude-standard",
   ]);
-  if (!untracked.ok) return chunks;
+  if (!untracked.ok) return { chunks, truncated: false };
 
-  const files = untracked.stdout.split(/\r?\n/).filter(Boolean).slice(0, 200);
+  const allFiles = untracked.stdout.split(/\r?\n/).filter(Boolean);
+  const truncated = allFiles.length > 200;
+  const files = allFiles.slice(0, 200);
   for (const file of files) {
     const fullPath = join(repoRoot, file);
     if (isLikelyBinaryFile(fullPath)) {
@@ -125,19 +130,20 @@ export async function collectUntrackedDiffs(repoRoot: string): Promise<string[]>
       "--no-ext-diff",
       "--no-index",
       "--unified=3",
+      "--",
       "/dev/null",
       file,
     ]);
     // `git diff --no-index` exits 1 when differences exist, while writing the patch to stdout.
     if (patch.stdout.trim()) chunks.push(patch.stdout);
   }
-  return chunks;
+  return { chunks, truncated };
 }
 
 async function diffAgainst(
   repoRoot: string,
   ref: string,
-): Promise<{ files: DiffFile[]; rawPatch: string; error?: string }> {
+): Promise<{ files: DiffFile[]; rawPatch: string; untrackedTruncated: boolean; error?: string }> {
   const chunks: string[] = [];
   const tracked = await runGit(repoRoot, [
     "-c",
@@ -153,14 +159,19 @@ async function diffAgainst(
     return {
       files: [],
       rawPatch: "",
+      untrackedTruncated: false,
       error: tracked.stderr.trim() || `git diff failed against "${ref}".`,
     };
   }
   if (tracked.stdout.trim()) chunks.push(tracked.stdout);
   const untracked = await collectUntrackedDiffs(repoRoot);
-  chunks.push(...untracked);
+  chunks.push(...untracked.chunks);
   const rawPatch = chunks.join("\n");
-  return { files: parseUnifiedDiff(rawPatch), rawPatch };
+  return {
+    files: parseUnifiedDiff(rawPatch),
+    rawPatch,
+    untrackedTruncated: untracked.truncated,
+  };
 }
 
 export function hashPatch(patch: string): string {
@@ -196,6 +207,7 @@ export async function loadDiff(
     return {
       resolvedBaseRef: explicitBaseRef,
       diffError: result.error,
+      untrackedTruncated: result.untrackedTruncated,
       files: result.files,
       rawPatch: result.rawPatch,
       patchHash: hashPatch(result.rawPatch),
@@ -226,12 +238,14 @@ export async function loadDiff(
     ]);
     if (staged.stdout.trim()) chunks.push(staged.stdout);
     if (unstaged.stdout.trim()) chunks.push(unstaged.stdout);
-    chunks.push(...(await collectUntrackedDiffs(repoRoot)));
+    const untracked = await collectUntrackedDiffs(repoRoot);
+    chunks.push(...untracked.chunks);
     const rawPatch = chunks.join("\n");
     return {
       resolvedBaseRef: null,
       diffFallbackReason:
         "Repository has no commits yet; showing staged, unstaged, and untracked changes.",
+      untrackedTruncated: untracked.truncated,
       files: parseUnifiedDiff(rawPatch),
       rawPatch,
       patchHash: hashPatch(rawPatch),
@@ -243,6 +257,7 @@ export async function loadDiff(
     return {
       resolvedBaseRef: defaultRef,
       diffError: primary.error,
+      untrackedTruncated: primary.untrackedTruncated,
       files: primary.files,
       rawPatch: primary.rawPatch,
       patchHash: hashPatch(primary.rawPatch),
@@ -255,6 +270,7 @@ export async function loadDiff(
       return {
         resolvedBaseRef: "HEAD~1",
         diffFallbackReason: `No changes vs ${defaultRef}; showing latest commit (HEAD~1 to working tree).`,
+        untrackedTruncated: fallback.untrackedTruncated,
         files: fallback.files,
         rawPatch: fallback.rawPatch,
         patchHash: hashPatch(fallback.rawPatch),
@@ -412,10 +428,13 @@ export function computeRoundFileDeltaPreviews(
       continue;
     }
     const { added, removed } = multisetLineDelta(prevLines, currLines);
-    const previewLines = [
-      ...removed.slice(0, 20).map((l) => `removed: ${l}`),
-      ...added.slice(0, 20).map((l) => `added: ${l}`),
-    ];
+    const previewLines =
+      added.length === 0 && removed.length === 0
+        ? ["Lines reordered (same additions/removals)."]
+        : [
+            ...removed.slice(0, 20).map((l) => `removed: ${l}`),
+            ...added.slice(0, 20).map((l) => `added: ${l}`),
+          ];
     deltas.push({
       path,
       status: "modified",

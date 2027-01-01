@@ -1,5 +1,22 @@
 import { esc } from "../markdown.js";
 
+const KW_RE =
+  /\b(import|export|from|const|let|var|function|async|await|return|if|else|for|of|in|while|class|interface|type|extends|implements|new|try|catch|finally|throw|def|fn|pub|struct|impl|match|SELECT|FROM|WHERE|JOIN|INSERT|UPDATE|DELETE|CREATE|TRUE|FALSE|null|undefined|true|false|None|True|False)\b/g;
+
+function highlightCodeLine(raw) {
+  const escaped = esc(raw);
+  const slots = [];
+  const stash = (html) => `\u0000T${slots.push(html) - 1}\u0000`;
+  let s = escaped
+    .replace(/(&quot;(?:(?!&quot;).)*&quot;|&#39;(?:(?!&#39;).)*&#39;|`[^`]*`)/g, (m) =>
+      stash(`<span class="tok-str">${m}</span>`),
+    )
+    .replace(/(^|\s)(\/\/.*|#\s.*)$/, (_m, lead, cmt) => `${lead}${stash(`<span class="tok-cmt">${cmt}</span>`)}`)
+    .replace(KW_RE, (m) => stash(`<span class="tok-kw">${m}</span>`))
+    .replace(/\b(\d+(?:\.\d+)?)\b/g, (m) => stash(`<span class="tok-num">${m}</span>`));
+  return s.replace(/\u0000T(\d+)\u0000/g, (_m, i) => slots[Number(i)] ?? "");
+}
+
 export function getVisibleDiffFiles(state, diffScope) {
   if (!state) return [];
   const hasDelta = Boolean(state.deltaFromPrevious);
@@ -38,8 +55,9 @@ export function renderDiff(root, state, ctx) {
       <span class="pill">${visibleFiles.length} file${visibleFiles.length === 1 ? "" : "s"} shown</span>
       ${filterBar}
     </div>
-    ${state.diffFallbackReason ? `<div class="diff-notice">${esc(state.diffFallbackReason)}</div>` : ""}
-    ${state.diffError ? `<div class="diff-error">${esc(state.diffError)}</div>` : ""}`;
+      ${state.diffFallbackReason ? `<div class="diff-notice">${esc(state.diffFallbackReason)}</div>` : ""}
+      ${state.untrackedTruncated ? `<div class="diff-notice">More than 200 untracked files detected; only the first 200 untracked files are shown in this diff.</div>` : ""}
+      ${state.diffError ? `<div class="diff-error">${esc(state.diffError)}</div>` : ""}`;
 
   if (visibleFiles.length === 0) {
     root.innerHTML =
@@ -85,7 +103,10 @@ export function renderDiff(root, state, ctx) {
             ctx.activeComposer.side === side;
 
           const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
-          const codeText = line.kind === "hunk" ? line.text : `${prefix}${line.text}`;
+          const codeHtml =
+            line.kind === "hunk"
+              ? esc(line.text)
+              : `${esc(prefix)}${highlightCodeLine(line.text)}`;
 
           const inlineHtml =
             lineAnns.length > 0
@@ -104,10 +125,10 @@ export function renderDiff(root, state, ctx) {
 
           return `
             <tr class="${line.kind} ${isCommentable ? "commentable" : ""} ${lineAnns.length > 0 ? "has-ann" : ""}"
-              ${isCommentable ? `data-diff-target="${esc(file.path)}" data-diff-anchor="${esc(anchor)}" data-diff-side="${side}"` : ""}>
+              ${isCommentable ? `tabindex="0" role="button" aria-label="Comment on ${esc(file.path)} ${esc(anchor)}" data-diff-target="${esc(file.path)}" data-diff-anchor="${esc(anchor)}" data-diff-side="${side}" data-diff-line-num="${line.kind === "del" ? line.oldLine ?? "" : line.newLine ?? ""}" data-diff-line-text="${esc(line.text.slice(0, 200))}"` : ""}>
               <td class="ln">${line.oldLine ?? ""}</td>
               <td class="ln">${line.newLine ?? ""}</td>
-              <td class="code">${esc(codeText)}</td>
+              <td class="code">${codeHtml}</td>
             </tr>
             ${inlineHtml}
             ${rowActive ? `<tr><td colspan="3">${ctx.renderComposer(ctx.activeComposer)}</td></tr>` : ""}`;

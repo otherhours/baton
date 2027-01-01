@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   confinePath,
+  confineRealPath,
   defaultSessionIdForRepo,
+  isAllowedHostHeader,
   isLoopbackHttpUrl,
   sanitizeDomAnchor,
   sanitizeElementHtml,
@@ -92,6 +94,33 @@ describe("security helpers", () => {
     const b = defaultSessionIdForRepo("/tmp/My App");
     assert.equal(a, b);
     assert.match(a, /^my-app-[a-f0-9]{8}$/);
+  });
+
+  it("redacts data-token/data-secret on non-input tags, blocks symlink escapes, and validates Host headers", () => {
+    const divClean = sanitizeElementHtml('<div data-token="sk_live_123" data-secret=xyz>ok</div>');
+    assert.doesNotMatch(divClean, /sk_live_123/);
+    assert.doesNotMatch(divClean, /xyz/);
+    assert.match(divClean, /\[redacted\]/);
+
+    const root = mkdtempSync(join(tmpdir(), "baton-sym-root-"));
+    const outside = mkdtempSync(join(tmpdir(), "baton-sym-out-"));
+    try {
+      const secretFile = join(outside, "secret.md");
+      writeFileSync(secretFile, "top secret");
+      const insideDir = join(root, "docs");
+      mkdirSync(insideDir);
+      symlinkSync(secretFile, join(insideDir, "escape.md"));
+      assert.throws(() => confineRealPath(root, "docs/escape.md"), /symlink/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+
+    assert.equal(isAllowedHostHeader("127.0.0.1:4310", 4310), true);
+    assert.equal(isAllowedHostHeader("localhost:4310", 4310), true);
+    assert.equal(isAllowedHostHeader("[::1]:4310", 4310), true);
+    assert.equal(isAllowedHostHeader("evil.example:4310", 4310), false);
+    assert.equal(isAllowedHostHeader("127.0.0.1:9999", 4310), false);
   });
 });
 

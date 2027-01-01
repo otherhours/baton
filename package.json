@@ -4,6 +4,9 @@
   "description": "Zero-dependency local cockpit for understanding what your coding agent did and steering it across rounds.",
   "type": "module",
   "private": true,
+  "bin": {
+    "baton": "./baton.ts"
+  },
   "engines": {
     "node": ">=24.0.0"
   },

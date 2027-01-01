@@ -39,9 +39,11 @@ import {
 import { buildInspectorSnippetUrl, ProxyManager } from "./proxy.ts";
 import {
   confinePath,
+  confineRealPath,
   defaultSessionIdForRepo,
   extractRequestToken,
   generateToken,
+  isAllowedHostHeader,
   isAllowedOrigin,
   isLoopbackHttpUrl,
   isSafeHttpUrl,
@@ -60,6 +62,7 @@ import {
 } from "./store.ts";
 import {
   deriveSummaryFromDiff,
+  findMissingResolutionIds,
   loadResolutionsFile,
   loadSummaryFile,
   normalizeResolutions,
@@ -91,6 +94,8 @@ export interface ServerOptions {
   afterPath?: string;
   appUrl?: string;
   insecureLocalhost?: boolean;
+  caCertPath?: string;
+  proxyPort?: number;
   liveMode?: "iframe" | "tab" | "snippet";
   summaryPath?: string;
   resolutionsPath?: string;
@@ -125,6 +130,9 @@ interface SessionContext {
   afterLabel?: string;
   appUrl?: string;
   insecureLocalhost: boolean;
+  caCertPath?: string;
+  proxyPort?: number;
+  authCookieWarning?: boolean;
   liveMode: "iframe" | "tab" | "snippet";
   proxyUrl?: string;
   proxyError?: string;
@@ -213,6 +221,7 @@ export async function startReviewServer(
   const token = options.token ?? generateToken();
   const once = Boolean(options.once);
   const idleMinutes = options.idleMinutes && options.idleMinutes > 0 ? options.idleMinutes : 0;
+  const requireReadToken = process.env.BATON_REQUIRE_READ_TOKEN === "1";
 
   const sessions = new Map<string, SessionContext>();
   let lastActiveSessionId = options.sessionId
@@ -249,11 +258,14 @@ export async function startReviewServer(
     status: number;
     error?: string;
   } {
+    if (!isAllowedHostHeader(req.headers.host, activePort > 0 ? activePort : undefined)) {
+      return { ok: false, status: 403, error: `Disallowed Host header: ${req.headers.host}` };
+    }
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
     if (!isAllowedOrigin(origin, allowedOriginsSet())) {
       return { ok: false, status: 403, error: `Disallowed Origin: ${origin}` };
     }
-    if (requireToken) {
+    if (requireToken || requireReadToken) {
       const provided = extractRequestToken(req, url);
       if (!provided || !timingSafeTokenEqual(token, provided)) {
         return { ok: false, status: 403, error: "Invalid or missing X-Baton-Token" };
@@ -298,6 +310,9 @@ export async function startReviewServer(
       afterLabel: record.afterLabel,
       appUrl: record.appUrl,
       insecureLocalhost: Boolean(record.insecureLocalhost),
+      caCertPath: options.caCertPath,
+      proxyPort: options.proxyPort,
+      authCookieWarning: false,
       liveMode: record.liveMode ?? "iframe",
       summaryOverride: record.summaryOverride ?? null,
       phase: record.phase ?? "reviewing",
@@ -362,21 +377,19 @@ export async function startReviewServer(
     const planPath = overridePlanPath === undefined ? ctx.record.planPath : overridePlanPath;
     if (!planPath) return { markdown: "" };
     try {
-      const fullPath = confinePath(ctx.record.repoRoot, planPath);
+      const fullPath = confineRealPath(ctx.record.repoRoot, planPath);
       if (!existsSync(fullPath)) {
         return {
           markdown: `# Missing plan\n\nCould not find \`${planPath}\` in \`${ctx.record.repoRoot}\`.`,
         };
       }
       return { markdown: readFileSync(fullPath, "utf8") };
-    } catch {
-      const fullPath = resolve(ctx.record.repoRoot, planPath);
-      if (!existsSync(fullPath)) {
-        return {
-          markdown: `# Missing plan\n\nCould not find \`${planPath}\`.`,
-        };
-      }
-      return { markdown: readFileSync(fullPath, "utf8") };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Invalid plan path";
+      return {
+        markdown: `# Invalid plan path\n\nRefused to read \`${planPath}\`: ${message}`,
+        error: message,
+      };
     }
   }
 
@@ -404,6 +417,7 @@ export async function startReviewServer(
       appUrl: ctx.appUrl,
       proxyUrl: ctx.proxyUrl,
       proxyError: ctx.proxyError,
+      authCookieWarning: ctx.authCookieWarning || undefined,
       snippetUrl,
       liveMode: ctx.liveMode,
     };
@@ -458,8 +472,19 @@ export async function startReviewServer(
         batonPort: activePort,
         token,
         insecureLocalhost: ctx.insecureLocalhost,
+        caCertPath: ctx.caCertPath,
+        proxyPort: ctx.proxyPort,
+        onAuthCookieWarning: () => {
+          if (!ctx.authCookieWarning) {
+            ctx.authCookieWarning = true;
+            void buildSnapshot(ctx)
+              .then((snap) => broadcast(ctx, { type: "session_updated", session: snap }))
+              .catch(() => {});
+          }
+        },
       });
       ctx.proxyUrl = proxy.proxyUrl;
+      ctx.authCookieWarning = proxy.hasAuthCookieWarning();
       ctx.proxyError = undefined;
     } catch (err) {
       ctx.proxyUrl = undefined;
@@ -626,10 +651,21 @@ export async function startReviewServer(
     }
 
     if (body.resolutions && body.resolutions.length > 0) {
+      const providedIds = new Set(body.resolutions.map((r) => r.annotationId));
       const { unknownIds } = applyResolutionsInternal(ctx, body.resolutions);
       if (unknownIds.length > 0) {
         resolutionWarnings.push(
           `Ignored unknown annotation ID(s): ${unknownIds.join(", ")}`,
+        );
+      }
+      const missingIds = findMissingResolutionIds(
+        ctx.record.annotations,
+        ctx.record.currentRound,
+        providedIds,
+      );
+      if (missingIds.length > 0) {
+        resolutionWarnings.push(
+          `Missing verdict(s) for open carried-over annotation ID(s): ${missingIds.join(", ")}`,
         );
       }
     }
@@ -796,6 +832,7 @@ export async function startReviewServer(
       resolvedBaseRef: diff.resolvedBaseRef,
       diffFallbackReason: diff.diffFallbackReason,
       diffError: diff.diffError,
+      untrackedTruncated: diff.untrackedTruncated || undefined,
       diffFiles: diff.files,
       visual,
       annotations: ctx.record.annotations,
@@ -857,6 +894,66 @@ export async function startReviewServer(
     });
   }
 
+  function buildMarkdownExport(snap: ReviewSessionSnapshot): string {
+    const lines: string[] = [
+      `# baton Review Report — ${snap.sessionId} (Round ${snap.roundNumber})`,
+      "",
+      `- **Repo:** \`${snap.repoRoot}\``,
+      `- **Phase:** ${snap.phase}`,
+      `- **Base:** \`${snap.resolvedBaseRef ?? snap.baseRef}\``,
+      `- **Updated:** ${snap.updatedAt}`,
+      "",
+      `## Walkthrough: ${snap.summary.headline}`,
+    ];
+    if (snap.summary.nextAction) {
+      lines.push("", `**Focus:** ${snap.summary.nextAction}`);
+    }
+    if (snap.summary.changes.length > 0) {
+      lines.push("", "### Changes");
+      for (const ch of snap.summary.changes) {
+        lines.push(`- **${ch.title}** (\`${ch.id}\`)`);
+        if (ch.intent) lines.push(`  - ${ch.intent}`);
+        if (ch.uncertainty) lines.push(`  - *Check carefully:* ${ch.uncertainty}`);
+      }
+    }
+    if (snap.summary.risks.length > 0) {
+      lines.push("", "### Risks & caveats");
+      for (const risk of snap.summary.risks) lines.push(`- ${risk}`);
+    }
+    const answerList = Object.values(snap.answers ?? {});
+    if (answerList.length > 0) {
+      const qById = new Map(snap.questions.map((q) => [q.id, q]));
+      lines.push("", "## Plan Answers");
+      for (const ans of answerList) {
+        const q = qById.get(ans.questionId);
+        const value = ans.text?.trim() || ans.selected.join(", ") || "Skipped";
+        lines.push(`- **${ans.questionId}${q ? `: ${q.prompt}` : ""}** — ${value}`);
+        if (ans.note?.trim()) lines.push(`  - Note: ${ans.note.trim()}`);
+      }
+    }
+    if (snap.annotations.length > 0) {
+      lines.push("", "## Annotations & Verdicts");
+      for (const ann of snap.annotations) {
+        lines.push(
+          `- \`${ann.id}\` [${ann.surface}] **${ann.target}** · ${ann.anchor} (${ann.status}, R${ann.roundCreated}): ${ann.comment}`,
+        );
+        const res = snap.resolutions[ann.id];
+        if (res) {
+          lines.push(`  - Verdict (${res.verdict}, R${res.resolvedInRound}): ${res.explanation}`);
+        }
+      }
+    }
+    if (snap.lastDecision) {
+      lines.push(
+        "",
+        `## Last Decision`,
+        `- **Decision:** ${snap.lastDecision.decision} (Round ${snap.lastDecision.roundNumber}, ${snap.lastDecision.submittedAt})`,
+      );
+      if (snap.lastDecision.notes) lines.push(`- **Notes:** ${snap.lastDecision.notes}`);
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
   function serveIndexHtml(res: ServerResponse, sessionId?: string): void {
     const indexPath = join(publicDir, "index.html");
     let html = readFileSync(indexPath, "utf8");
@@ -871,6 +968,7 @@ export async function startReviewServer(
     res.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
     });
     res.end(html);
   }
@@ -885,6 +983,7 @@ export async function startReviewServer(
       const headers: Record<string, string> = {
         "content-type": mime,
         "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
       };
       if (corsOrigin) {
         headers["access-control-allow-origin"] = corsOrigin;
@@ -908,9 +1007,44 @@ export async function startReviewServer(
     corsOrigin?: string,
   ): Promise<void> {
     if (method === "GET" && (rest === "" || rest === "/")) {
+      const auth = verifyAuth(req, url, false);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error }, corsOrigin);
+        return;
+      }
       const roundParam = url.searchParams.get("round");
       const roundNum = roundParam ? Number.parseInt(roundParam, 10) : undefined;
       sendJson(res, 200, await buildSnapshot(ctx, roundNum), corsOrigin);
+      return;
+    }
+
+    if (method === "GET" && rest === "/export") {
+      const auth = verifyAuth(req, url, false);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error }, corsOrigin);
+        return;
+      }
+      const format = (url.searchParams.get("format") || "md").toLowerCase();
+      const roundParam = url.searchParams.get("round");
+      const roundNum = roundParam ? Number.parseInt(roundParam, 10) : undefined;
+      const snap = await buildSnapshot(ctx, roundNum);
+      if (format === "json") {
+        res.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "content-disposition": `attachment; filename="baton-${ctx.record.sessionId}-r${snap.roundNumber}.json"`,
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
+        res.end(JSON.stringify(snap, null, 2));
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": "text/markdown; charset=utf-8",
+        "content-disposition": `attachment; filename="baton-${ctx.record.sessionId}-r${snap.roundNumber}.md"`,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      res.end(buildMarkdownExport(snap));
       return;
     }
 
@@ -933,13 +1067,23 @@ export async function startReviewServer(
       const snap = await buildSnapshot(ctx);
       res.write(`data: ${JSON.stringify({ type: "snapshot", session: snap })}\n\n`);
       ctx.sseClients.add(res);
+      const heartbeat = setInterval(() => {
+        if (!res.writableEnded) res.write(": keepalive\n\n");
+      }, 25_000);
+      heartbeat.unref?.();
       req.on("close", () => {
+        clearInterval(heartbeat);
         ctx.sseClients.delete(res);
       });
       return;
     }
 
     if (method === "GET" && rest === "/asset") {
+      const auth = verifyAuth(req, url, false);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error }, corsOrigin);
+        return;
+      }
       const file = url.searchParams.get("file");
       if (file) {
         const asset = store.readAsset(ctx.record.sessionId, file);
@@ -950,6 +1094,8 @@ export async function startReviewServer(
         res.writeHead(200, {
           "content-type": asset.contentType,
           "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+          "content-security-policy": "sandbox",
         });
         res.end(asset.bytes);
         return;
@@ -958,7 +1104,7 @@ export async function startReviewServer(
       const ref = url.searchParams.get("ref");
       if (ref) {
         try {
-          const full = confinePath(ctx.record.repoRoot, ref);
+          const full = confineRealPath(ctx.record.repoRoot, ref);
           const ext = extname(full).toLowerCase();
           const contentType = ALLOWED_IMAGE_MIME[ext];
           if (!contentType || !existsSync(full) || statSync(full).size > MAX_ASSET_BYTES) {
@@ -968,6 +1114,8 @@ export async function startReviewServer(
           res.writeHead(200, {
             "content-type": contentType,
             "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+            "content-security-policy": "sandbox",
           });
           res.end(readFileSync(full));
         } catch {
@@ -995,12 +1143,19 @@ export async function startReviewServer(
       res.writeHead(200, {
         "content-type": asset.contentType,
         "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "sandbox",
       });
       res.end(asset.bytes);
       return;
     }
 
     if (method === "GET" && rest.startsWith("/rounds/")) {
+      const auth = verifyAuth(req, url, false);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: auth.error }, corsOrigin);
+        return;
+      }
       const roundNum = Number.parseInt(rest.slice("/rounds/".length), 10);
       const round = store.loadRound(ctx.record.sessionId, roundNum);
       if (!round) {
@@ -1027,17 +1182,41 @@ export async function startReviewServer(
         sendJson(res, auth.status, { error: auth.error }, corsOrigin);
         return;
       }
+      const replay = url.searchParams.get("replay") === "1";
+      if (replay && ctx.lastDecision) {
+        sendJson(res, 200, ctx.lastDecision, corsOrigin);
+        return;
+      }
+      const timeoutSecRaw = url.searchParams.get("timeout");
+      const timeoutSec = timeoutSecRaw ? Number.parseFloat(timeoutSecRaw) : 0;
       let settled = false;
+      let timer: NodeJS.Timeout | undefined;
       const finish = (decision: ReviewDecision) => {
         if (settled) return;
         settled = true;
+        if (timer) clearTimeout(timer);
         ctx.waiters.delete(finish);
         sendJson(res, 200, decision, corsOrigin);
       };
+      if (Number.isFinite(timeoutSec) && timeoutSec > 0) {
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          ctx.waiters.delete(finish);
+          sendJson(
+            res,
+            408,
+            { timeout: true, sessionId: ctx.record.sessionId, phase: ctx.phase, roundNumber: ctx.record.currentRound },
+            corsOrigin,
+          );
+        }, timeoutSec * 1000);
+        timer.unref?.();
+      }
       ctx.waiters.add(finish);
       res.on("close", () => {
         if (!settled && !res.writableEnded) {
           settled = true;
+          if (timer) clearTimeout(timer);
           ctx.waiters.delete(finish);
         }
       });
@@ -1093,6 +1272,10 @@ export async function startReviewServer(
         target?: string;
         anchor?: string;
         side?: "old" | "new";
+        diffLineStart?: number;
+        diffLineEnd?: number;
+        diffLineText?: string;
+        clientId?: string;
         xPct?: number;
         yPct?: number;
         dom?: unknown;
@@ -1124,6 +1307,22 @@ export async function startReviewServer(
         target: body.target.trim().slice(0, 400),
         anchor: body.anchor.trim().slice(0, 300),
         side: body.side,
+        diffLineStart:
+          typeof body.diffLineStart === "number" && Number.isInteger(body.diffLineStart)
+            ? body.diffLineStart
+            : undefined,
+        diffLineEnd:
+          typeof body.diffLineEnd === "number" && Number.isInteger(body.diffLineEnd)
+            ? body.diffLineEnd
+            : undefined,
+        diffLineText:
+          typeof body.diffLineText === "string" && body.diffLineText.trim()
+            ? body.diffLineText.slice(0, 300)
+            : undefined,
+        clientId:
+          typeof body.clientId === "string" && body.clientId.trim()
+            ? body.clientId.trim().slice(0, 120)
+            : undefined,
         xPct: typeof body.xPct === "number" ? body.xPct : undefined,
         yPct: typeof body.yPct === "number" ? body.yPct : undefined,
         dom: sanitizeDomAnchor(body.dom),
@@ -1305,7 +1504,20 @@ export async function startReviewServer(
         console.log(JSON.stringify(decision, null, 2));
       }
 
-      sendJson(res, 200, decision, corsOrigin);
+      const warnings: string[] = [];
+      if (decision.decision === "approved") {
+        if (openAnnotations.length > 0) {
+          warnings.push(`${openAnnotations.length} open/re-opened annotation(s) remain unresolved.`);
+        }
+        const unanswered = parsedPlan.questions.filter(
+          (q) => !q.settled && !ctx.record.draft.answers[q.id],
+        );
+        if (unanswered.length > 0) {
+          warnings.push(`${unanswered.length} plan question(s) are unanswered.`);
+        }
+      }
+
+      sendJson(res, 200, warnings.length > 0 ? { ...decision, warnings } : decision, corsOrigin);
 
       for (const notify of [...ctx.waiters]) {
         notify(decision);
@@ -1448,7 +1660,26 @@ export async function startReviewServer(
         return;
       }
 
+      if (method === "GET" && url.pathname === "/favicon.svg") {
+        const iconPath = join(repoDir, "assets", "icon.svg");
+        if (existsSync(iconPath)) {
+          res.writeHead(200, {
+            "content-type": "image/svg+xml; charset=utf-8",
+            "cache-control": "public, max-age=3600",
+            "x-content-type-options": "nosniff",
+            "content-security-policy": "sandbox",
+          });
+          res.end(readFileSync(iconPath));
+          return;
+        }
+      }
+
       if (method === "GET" && url.pathname === "/api/sessions") {
+        const auth = verifyAuth(req, url, false);
+        if (!auth.ok) {
+          sendJson(res, auth.status, { error: auth.error }, corsOrigin);
+          return;
+        }
         sendJson(res, 200, { sessions: buildSessionList() }, corsOrigin);
         return;
       }
@@ -1604,6 +1835,7 @@ if (isDirectEntry(import.meta.url)) {
   };
   const port = Number.parseInt(readFlag("--port") ?? "4310", 10);
   const idleRaw = readFlag("--idle-minutes");
+  const proxyPortRaw = readFlag("--proxy-port");
   const running = await startReviewServer({
     port,
     dataDir: readFlag("--data-dir"),
@@ -1614,6 +1846,8 @@ if (isDirectEntry(import.meta.url)) {
     afterPath: readFlag("--after"),
     appUrl: readFlag("--url"),
     insecureLocalhost: args.includes("--insecure-localhost"),
+    caCertPath: readFlag("--ca-cert"),
+    proxyPort: proxyPortRaw ? Number.parseInt(proxyPortRaw, 10) : undefined,
     summaryPath: readFlag("--summary"),
     resolutionsPath: readFlag("--resolutions"),
     sessionId: readFlag("--session"),

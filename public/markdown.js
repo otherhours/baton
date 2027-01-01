@@ -70,31 +70,67 @@ export function renderMarkdown(markdown, options = {}) {
   const lines = String(markdown ?? "").split(/\r?\n/);
   const out = [];
   let inCode = false;
+  let codeFence = "";
   let codeLang = "";
   let codeBuf = [];
   let listType = null; // "ul" | "ol"
   let inTable = false;
   let inQuote = false;
+  let quoteLines = [];
+
+  const flushQuote = () => {
+    if (!inQuote) return;
+    const first = quoteLines[0] ?? "";
+    const alertMatch = first.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
+    if (alertMatch) {
+      const kind = alertMatch[1].toUpperCase();
+      const tone =
+        kind === "WARNING"
+          ? "warn"
+          : kind === "TIP"
+            ? "tip"
+            : kind === "CAUTION"
+              ? "caution"
+              : "note";
+      const rest = [alertMatch[2], ...quoteLines.slice(1)].filter(Boolean);
+      out.push(
+        `<div class="md-callout ${tone}"><div class="md-callout-title">${esc(kind)}</div>${rest.map((l) => `<p>${inlineMd(l, sessionId)}</p>`).join("")}</div>`,
+      );
+    } else {
+      out.push(`<blockquote>${quoteLines.map((l) => `<p>${inlineMd(l, sessionId)}</p>`).join("")}</blockquote>`);
+    }
+    inQuote = false;
+    quoteLines = [];
+  };
 
   const closeBlocks = () => {
     if (listType) { out.push(`</${listType}>`); listType = null; }
-    if (inTable) { out.push("</tbody></table>"); inTable = false; }
-    if (inQuote) { out.push("</blockquote>"); inQuote = false; }
+    if (inTable) { out.push("</tbody></table></div>"); inTable = false; }
+    flushQuote();
   };
 
   for (const raw of lines) {
-    if (raw.trim().startsWith("```")) {
+    const trimmed = raw.trim();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+    if (!inCode && fenceMatch) {
       closeBlocks();
-      if (!inCode) {
-        inCode = true;
-        codeLang = raw.trim().slice(3).trim();
-        codeBuf = [];
+      inCode = true;
+      codeFence = fenceMatch[1][0];
+      codeLang = fenceMatch[2].trim();
+      codeBuf = [];
+      continue;
+    }
+    if (inCode && trimmed.startsWith(codeFence.repeat(3))) {
+      const cls = codeLang ? ` class="language-${esc(codeLang)}"` : "";
+      const codeHtml = `<pre><code${cls}>${esc(codeBuf.join("\n"))}</code></pre>`;
+      if (codeLang.toLowerCase() === "mermaid") {
+        out.push(`<div class="mermaid-block"><span class="mermaid-badge">mermaid source</span>${codeHtml}</div>`);
       } else {
-        const cls = codeLang ? ` class="language-${esc(codeLang)}"` : "";
-        out.push(`<pre><code${cls}>${esc(codeBuf.join("\n"))}</code></pre>`);
-        inCode = false;
-        codeLang = "";
+        out.push(codeHtml);
       }
+      inCode = false;
+      codeFence = "";
+      codeLang = "";
       continue;
     }
     if (inCode) {
@@ -102,7 +138,7 @@ export function renderMarkdown(markdown, options = {}) {
       continue;
     }
 
-    const line = raw.trim();
+    const line = trimmed;
     if (!line) {
       closeBlocks();
       continue;
@@ -133,21 +169,21 @@ export function renderMarkdown(markdown, options = {}) {
       continue;
     }
 
-    if (line.startsWith("> ")) {
+    if (line.startsWith("> ") || line === ">") {
       if (listType) { out.push(`</${listType}>`); listType = null; }
-      if (inTable) { out.push("</tbody></table>"); inTable = false; }
-      if (!inQuote) { out.push("<blockquote>"); inQuote = true; }
-      out.push(`<p>${inlineMd(line.slice(2), sessionId)}</p>`);
+      if (inTable) { out.push("</tbody></table></div>"); inTable = false; }
+      inQuote = true;
+      quoteLines.push(line === ">" ? "" : line.slice(2));
       continue;
     }
 
     if (line.startsWith("|") && line.endsWith("|")) {
       if (/^\|[\s-:|]+\|$/.test(line)) continue;
       if (listType) { out.push(`</${listType}>`); listType = null; }
-      if (inQuote) { out.push("</blockquote>"); inQuote = false; }
+      flushQuote();
       const cells = line.split("|").slice(1, -1).map((c) => inlineMd(c.trim(), sessionId));
       if (!inTable) {
-        out.push(`<table><thead><tr>${cells.map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`);
+        out.push(`<div class="table-wrap"><table><thead><tr>${cells.map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`);
         inTable = true;
       } else {
         out.push(`<tr>${cells.map((c) => `<td>${c}</td>`).join("")}</tr>`);
@@ -155,27 +191,30 @@ export function renderMarkdown(markdown, options = {}) {
       continue;
     }
 
+    const indentSpaces = (raw.match(/^(\s*)/)?.[1] ?? "").replace(/\t/g, "  ").length;
     if (/^[-*+]\s+/.test(line)) {
-      if (inTable) { out.push("</tbody></table>"); inTable = false; }
-      if (inQuote) { out.push("</blockquote>"); inQuote = false; }
+      if (inTable) { out.push("</tbody></table></div>"); inTable = false; }
+      flushQuote();
       if (listType !== "ul") {
         if (listType) out.push(`</${listType}>`);
         out.push("<ul>");
         listType = "ul";
       }
-      out.push(`<li>${inlineMd(line.replace(/^[-*+]\s+/, ""), sessionId)}</li>`);
+      const pad = indentSpaces >= 2 ? ` style="margin-left:${Math.min(indentSpaces * 8, 32)}px"` : "";
+      out.push(`<li${pad}>${inlineMd(line.replace(/^[-*+]\s+/, ""), sessionId)}</li>`);
       continue;
     }
 
     if (/^\d+\.\s+/.test(line)) {
-      if (inTable) { out.push("</tbody></table>"); inTable = false; }
-      if (inQuote) { out.push("</blockquote>"); inQuote = false; }
+      if (inTable) { out.push("</tbody></table></div>"); inTable = false; }
+      flushQuote();
       if (listType !== "ol") {
         if (listType) out.push(`</${listType}>`);
         out.push("<ol>");
         listType = "ol";
       }
-      out.push(`<li>${inlineMd(line.replace(/^\d+\.\s+/, ""), sessionId)}</li>`);
+      const pad = indentSpaces >= 2 ? ` style="margin-left:${Math.min(indentSpaces * 8, 32)}px"` : "";
+      out.push(`<li${pad}>${inlineMd(line.replace(/^\d+\.\s+/, ""), sessionId)}</li>`);
       continue;
     }
 

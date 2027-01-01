@@ -20,11 +20,16 @@
     "position",
     "color",
     "backgroundColor",
+    "fontFamily",
     "fontSize",
     "fontWeight",
+    "lineHeight",
     "padding",
+    "margin",
     "gap",
+    "border",
     "borderRadius",
+    "boxShadow",
     "opacity",
   ];
 
@@ -136,7 +141,8 @@
         color: #f9fafb;
       }
       .pill button:hover, .pill a:hover { background: rgba(255,255,255,0.22); }
-      .pill button.active { background: #2563eb; color: #fff; }
+      .pill button:focus-visible, .pill a:focus-visible { outline: 2px solid #fbbf24; outline-offset: 2px; }
+      .pill button.active { background: #c44522; color: #fff; }
       .pill .warn { color: #fbbf24; font-size: 11px; }
       .popover {
         position: fixed;
@@ -375,6 +381,11 @@
         }
         if (names.length > 0) return names.join(" > ");
       }
+
+      const astroAttr = [...(el.attributes || [])].find((a) => a.name.startsWith("data-astro-cid-"));
+      if (astroAttr) return `Astro (${astroAttr.name})`;
+      const shopifySection = el.closest?.("[id^='shopify-section-']");
+      if (shopifySection) return `Shopify (${shopifySection.id.replace(/^shopify-section-/, "")})`;
     } catch {
       // ignore framework introspection failures
     }
@@ -416,6 +427,29 @@
       if (cs[key]) computedStyles[key] = String(cs[key]).slice(0, 80);
     }
     const textRaw = sensitive ? "[redacted]" : (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    const ariaAttributes = {};
+    for (const attr of [...(el.attributes || [])]) {
+      if (attr.name.startsWith("aria-") && Object.keys(ariaAttributes).length < 12) {
+        ariaAttributes[attr.name] = String(attr.value).slice(0, 80);
+      }
+    }
+    const labelledBy = el.getAttribute("aria-labelledby");
+    const labelledByText = labelledBy
+      ? labelledBy
+          .split(/\s+/)
+          .map((id) => document.getElementById(id)?.textContent?.trim() || "")
+          .filter(Boolean)
+          .join(" ")
+      : "";
+    const assocLabel = el.id ? document.querySelector(`label[for="${cssEscape(el.id)}"]`)?.textContent?.trim() || "" : "";
+    const computedAccessibleName =
+      el.getAttribute("aria-label") ||
+      labelledByText ||
+      assocLabel ||
+      el.getAttribute("alt") ||
+      el.getAttribute("title") ||
+      (sensitive ? undefined : textRaw.slice(0, 120)) ||
+      undefined;
     const route = currentRoute();
     return {
       url: `${targetOrigin}${route}`,
@@ -430,7 +464,9 @@
       fallbackSelectors,
       tagName: el.tagName.toLowerCase(),
       role: el.getAttribute("role") || undefined,
-      accessibleName: el.getAttribute("aria-label") || undefined,
+      accessibleName: computedAccessibleName,
+      ariaAttributes: Object.keys(ariaAttributes).length > 0 ? ariaAttributes : undefined,
+      tabIndex: typeof el.tabIndex === "number" ? el.tabIndex : undefined,
       textSnippet: textRaw ? textRaw.slice(0, 120) : undefined,
       testId: el.getAttribute("data-testid") || el.getAttribute("data-test") || el.getAttribute("data-cy") || undefined,
       componentHint: getComponentHint(el),

@@ -7,12 +7,17 @@ function renderDomDetails(dom) {
   lines.push(`<div>${esc(dom.route)} · ${dom.viewport.width}x${dom.viewport.height}</div>`);
   lines.push(`<div>${esc(dom.selector)}</div>`);
   const styleSummary = Object.entries(dom.computedStyles ?? {})
-    .slice(0, 6)
+    .slice(0, 12)
     .map(([k, v]) => `${k}: ${v}`)
     .join("; ");
+  const cropHtml =
+    typeof dom.cropDataUrl === "string" && dom.cropDataUrl.startsWith("data:image/png;base64,")
+      ? `<img class="dom-crop-thumb" src="${esc(dom.cropDataUrl)}" alt="Captured element crop" />`
+      : "";
   return `
     <div class="dom-meta">
       ${lines.join("")}
+      ${cropHtml}
       ${styleSummary ? `<details style="margin-top:4px"><summary>Styles &amp; HTML</summary><div>${esc(styleSummary)}</div><div>${esc(dom.elementHtml)}</div></details>` : ""}
     </div>`;
 }
@@ -20,9 +25,8 @@ function renderDomDetails(dom) {
 export function filterAnnotations(annotations, trayFilter) {
   return (annotations ?? []).filter((ann) => {
     if (trayFilter === "open") return ann.status === "open" || ann.status === "reopened";
-    if (trayFilter === "resolved") {
-      return ann.status === "addressed" || ann.status === "accepted" || ann.status === "deferred" || ann.status === "disputed";
-    }
+    if (trayFilter === "triage") return ann.status === "disputed" || ann.status === "deferred";
+    if (trayFilter === "resolved") return ann.status === "addressed" || ann.status === "accepted";
     return true;
   });
 }
@@ -65,7 +69,9 @@ export function renderTray(state, ctx) {
   }
 
   document.querySelectorAll("[data-tray-filter]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.trayFilter === ctx.trayFilter);
+    const active = btn.dataset.trayFilter === ctx.trayFilter;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
   });
 
   const filtered = filterAnnotations(state.annotations, ctx.trayFilter);
@@ -98,10 +104,21 @@ export function renderTray(state, ctx) {
               </button>
               <span class="btn-row">
                 ${statusChip}
+                <button type="button" class="ghost" data-edit-ann="${esc(ann.id)}"${dis}>Edit</button>
                 <button type="button" class="danger-ghost" data-del-id="${esc(ann.id)}"${dis}>Remove</button>
               </span>
             </div>
-            <div>${esc(ann.comment)}</div>
+            ${
+              ctx.editingAnnId === ann.id && !readOnly
+                ? `<div class="composer" style="margin:6px 0 4px">
+                    <textarea id="edit-ann-text" aria-label="Edit annotation comment">${esc(ann.comment)}</textarea>
+                    <div class="btn-row">
+                      <button type="button" class="primary" data-save-edit-ann="${esc(ann.id)}">Save</button>
+                      <button type="button" data-cancel-edit-ann="1">Cancel</button>
+                    </div>
+                  </div>`
+                : `<div>${esc(ann.comment)}</div>`
+            }
             ${renderDomDetails(ann.dom)}
             ${resHtml}
             <div style="font-size:10.5px;color:var(--muted);margin-top:4px;">R${ann.roundCreated} · ${esc(ann.source)} · ${esc(ann.id)}</div>
@@ -123,6 +140,7 @@ export function renderTray(state, ctx) {
       <div class="btn-row" style="margin-top:8px;">
         <button type="button" class="ghost" data-out-mode="prompt">Agent Prompt</button>
         <button type="button" class="ghost" data-out-mode="json">Raw JSON</button>
+        <button type="button" class="ghost" data-export-md="1">Download .md</button>
       </div>
       <div class="output-box">${esc(content)}</div>`;
   }

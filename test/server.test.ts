@@ -484,4 +484,152 @@ describe("baton server v2", () => {
       rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  it("supports panel fixes: sandboxed assets, plan confinement, missing-resolution warnings, export, wait timeout/replay, approve warnings, and diff anchors", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "baton-panel-data-"));
+    const repo = makeTempGitRepo("baton-panel-repo-");
+    const outside = mkdtempSync(join(tmpdir(), "baton-panel-out-"));
+    writeFileSync(join(outside, "secret.md"), "NEVER_EXPOSE_THIS");
+    writeFileSync(join(repo, "icon.svg"), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+    writeFileSync(join(repo, "plan.md"), "# Plan\n\n:::question\nShip?\n- [ ] Yes\n- [ ] No\n:::\n");
+
+    const running = await startReviewServer({
+      port: 0,
+      dataDir,
+      repoRoot: repo,
+      sessionId: "panel-test",
+      once: true,
+    });
+
+    try {
+      const base = `http://127.0.0.1:${running.port}`;
+      const authHeaders = {
+        "content-type": "application/json",
+        "x-baton-token": running.token,
+      };
+
+      // Favicon served with sandbox CSP and nosniff
+      const favRes = await fetch(`${base}/favicon.svg`);
+      assert.equal(favRes.status, 200);
+      assert.equal(favRes.headers.get("content-security-policy"), "sandbox");
+      assert.equal(favRes.headers.get("x-content-type-options"), "nosniff");
+
+      // Plan path outside repoRoot is refused instead of bypassing confinePath
+      await fetch(`${base}/api/sessions/panel-test/rounds`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ planPath: join(outside, "secret.md") }),
+      });
+      const refusedSnap = (await (await fetch(`${base}/api/sessions/panel-test`)).json()) as ReviewSessionSnapshot;
+      assert.doesNotMatch(refusedSnap.planMarkdown, /NEVER_EXPOSE_THIS/);
+      assert.match(refusedSnap.planMarkdown, /Invalid plan path/);
+
+      // Configure valid plan + SVG asset
+      const setupSnap = (await (
+        await fetch(`${base}/api/sessions/panel-test/rounds`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ planPath: "plan.md", beforePath: "icon.svg" }),
+        })
+      ).json()) as ReviewSessionSnapshot;
+      assert.ok(setupSnap.visual?.beforeUrl);
+
+      // Asset responses carry sandbox CSP + nosniff
+      const assetRes = await fetch(`${base}${setupSnap.visual.beforeUrl}`);
+      assert.equal(assetRes.status, 200);
+      assert.equal(assetRes.headers.get("content-security-policy"), "sandbox");
+      assert.equal(assetRes.headers.get("x-content-type-options"), "nosniff");
+
+      // Wait timeout returns 408 cleanly
+      const waitTimeoutRes = await fetch(`${base}/api/sessions/panel-test/wait?timeout=0.08`, {
+        headers: { "x-baton-token": running.token },
+      });
+      assert.equal(waitTimeoutRes.status, 408);
+
+      // Structured diff anchor + clientId persisted
+      const ann1 = (await (
+        await fetch(`${base}/api/sessions/panel-test/annotations`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            surface: "diff",
+            target: "app.ts",
+            anchor: "line 1",
+            side: "new",
+            diffLineStart: 1,
+            diffLineEnd: 1,
+            diffLineText: "export const color = 'blue';",
+            clientId: "vscode-1",
+            comment: "First note",
+            source: "ide-adapter",
+          }),
+        })
+      ).json()) as { id: string; clientId?: string; diffLineStart?: number };
+      assert.equal(ann1.clientId, "vscode-1");
+      assert.equal(ann1.diffLineStart, 1);
+
+      const ann2 = (await (
+        await fetch(`${base}/api/sessions/panel-test/annotations`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            surface: "diff",
+            target: "app.ts",
+            anchor: "line 1",
+            side: "new",
+            comment: "Second note",
+            source: "ide-adapter",
+          }),
+        })
+      ).json()) as { id: string };
+
+      // Approve with open annotations + unanswered questions emits warnings & allows wait replay
+      const approveRes = (await (
+        await fetch(`${base}/api/sessions/panel-test/submit`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ decision: "approved" }),
+        })
+      ).json()) as ReviewDecision & { warnings?: string[] };
+      assert.equal(approveRes.decision, "approved");
+      assert.ok(Array.isArray(approveRes.warnings) && approveRes.warnings.length >= 2);
+
+      const replayRes = (await (
+        await fetch(`${base}/api/sessions/panel-test/wait?replay=1`, {
+          headers: { "x-baton-token": running.token },
+        })
+      ).json()) as ReviewDecision;
+      assert.equal(replayRes.decision, "approved");
+
+      // Round 2 resolution covering only ann1 emits warning for missing ann2
+      const r2 = (await (
+        await fetch(`${base}/api/sessions/panel-test/rounds`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            resolutions: [{ annotationId: ann1.id, verdict: "fixed", explanation: "Done." }],
+          }),
+        })
+      ).json()) as ReviewSessionSnapshot & { resolutionWarnings?: string[] };
+      assert.equal(
+        r2.resolutionWarnings?.some((w) => w.includes(ann2.id)),
+        true,
+        `Expected missing verdict warning for ${ann2.id}, got ${JSON.stringify(r2.resolutionWarnings)}`,
+      );
+
+      // Markdown export includes headline, annotation, and verdict
+      const exportRes = await fetch(`${base}/api/sessions/panel-test/export?format=md`);
+      assert.equal(exportRes.status, 200);
+      assert.match(exportRes.headers.get("content-disposition") ?? "", /attachment;/);
+      const md = await exportRes.text();
+      assert.match(md, /baton Review Report/);
+      assert.match(md, /First note/);
+      assert.match(md, /Verdict \(fixed/);
+    } finally {
+      await running.close();
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
 });

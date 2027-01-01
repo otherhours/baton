@@ -42,34 +42,31 @@ export function renderWalkthrough(root, state, ctx) {
 
   let changesHtml = "";
   if (summary.source === "derived") {
-    const filePaths = [];
-    const seen = new Set();
-    for (const ch of summary.changes) {
-      for (const f of ch.files ?? []) {
-        if (!seen.has(f.path)) {
-          seen.add(f.path);
-          filePaths.push(f.path);
-        }
-      }
-    }
     changesHtml =
-      filePaths.length === 0
-        ? `<p class="empty">No changed files yet. Attach <code>--summary &lt;file.json|.md&gt;</code> or make git edits to populate the walkthrough.</p>`
+      summary.changes.length === 0
+        ? `<div class="empty"><p><strong>No changed files detected yet.</strong></p><p>Make git edits or attach <code>--summary &lt;file.json|.md&gt;</code> for a plain-English walkthrough.</p></div>`
         : `
-          <div class="change-card">
-            <div class="change-head">
-              <div class="change-title">Changed files (${filePaths.length})</div>
-              <span class="chip">No --summary attached</span>
-            </div>
-            <div class="chip-row">
-              ${filePaths
+          <div class="surface-note">
+            Showing auto-derived diff stats because no <code>--summary</code> walkthrough was attached. Click any file below to jump into its diff.
+          </div>
+          ${summary.changes
+            .map((ch) => {
+              const filesHtml = (ch.files ?? [])
                 .map(
-                  (p) =>
-                    `<button type="button" class="chip" data-jump-file="${esc(p)}"><code>${esc(p)}</code></button>`,
+                  (f) =>
+                    `<button type="button" class="chip" data-jump-file="${esc(f.path)}"><code>${esc(f.path)}</code></button>`,
                 )
-                .join("")}
-            </div>
-          </div>`;
+                .join("");
+              return `
+                <article class="change-card" data-change-id="${esc(ch.id)}">
+                  <div class="change-head">
+                    <div class="change-title">${esc(ch.title)}</div>
+                  </div>
+                  ${ch.intent ? `<p class="change-intent">${esc(ch.intent)}</p>` : ""}
+                  <div class="chip-row">${filesHtml}</div>
+                </article>`;
+            })
+            .join("")}`;
   } else {
     changesHtml =
       summary.changes.length === 0

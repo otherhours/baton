@@ -27,7 +27,7 @@ Trigger this skill whenever the user includes `/baton` anywhere in their request
 3. **Launch the persistent review gate:**
 
 ```bash
-node /Users/hgo/repos/baton/baton.ts \
+baton \
   --json \
   [--summary /tmp/summary.json] \
   [--resolutions /tmp/resolutions.json] \
@@ -38,7 +38,10 @@ node /Users/hgo/repos/baton/baton.ts \
   [--url http://127.0.0.1:3000]
 ```
 
-- Write temp `--summary` and `--resolutions` JSON files under `${BATON_DATA_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/baton}` or `/tmp` — **never** inside the repo root, so they do not pollute the git diff.
+> If `baton` is not linked globally, invoke `node <path-to-baton>/baton.ts ...` (or `npm link` inside the baton checkout).
+
+- Write temp `--summary` and `--resolutions` JSON files under `${BATON_DATA_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/baton}` or `/tmp` — **never** inside the repo root, so they do not pollute the git diff (or pipe either one over stdin with `--summary -` / `--resolutions -`).
+- Use `--no-wait` to launch/update and exit immediately with the URL, `--wait-timeout <sec>` to bound blocking waits (exit code `3` on timeout), and `--status` / `--export md` to inspect or share a session.
 - `baton` reuses a single persistent daemon on **`http://127.0.0.1:4310`** (falling back to a free port only if another app holds `4310`), isolating each repo into its own `/s/<sessionId>` URL so concurrent repos never collide.
 - `baton` prints the live URL to **stderr** and does **not** open the browser automatically (pass `--open` only if requested).
 - Omit `--plan` when there is no plan file; omit unchanged flags on Round 2+ so prior session state stays intact.
@@ -52,14 +55,17 @@ node /Users/hgo/repos/baton/baton.ts \
 
 ## Management commands
 
-- `node /Users/hgo/repos/baton/baton.ts --list` — list active sessions
-- `node /Users/hgo/repos/baton/baton.ts --close --session <id>` — close one session
-- `node /Users/hgo/repos/baton/baton.ts --close` — stop the daemon
+- `baton --list` — list active sessions
+- `baton --status --session <id>` — check phase, round, and last decision
+- `baton --export md --session <id>` — export a standalone Markdown review report
+- `baton --close --session <id>` — close one session
+- `baton --close` — stop the daemon
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | `approved` |
+| `0` | `approved` (or `--no-wait` / `--status` / `--export` succeeded) |
 | `1` | `annotated` or `dismissed` (parse `decision` from JSON stdout) |
 | `2` | Startup/usage failure |
+| `3` | Wait timeout (`--wait-timeout` expired) |
