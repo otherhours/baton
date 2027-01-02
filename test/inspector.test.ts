@@ -890,4 +890,82 @@ describe("inspector.js in Node vm sandbox", () => {
     es.onmessage?.({ data: JSON.stringify({ type: "annotation_removed", id: "pin-2" }) });
     assert.equal(sb.getShadowEl("btn-pins").textContent, "Pins (1)");
   });
+
+  it("opens interactive pin popover with verdict, accept/edit/remove actions, and Escape close", async () => {
+    const sb = createInspectorSandbox({ route: "/tasks" });
+    sb.run();
+
+    sb.body.appendChild(new MockElement("button", { id: "cta-btn" }));
+    const es = sb.eventSources[0];
+    es.onmessage?.({
+      data: JSON.stringify({
+        type: "snapshot",
+        session: {
+          annotations: [
+            {
+              id: "pin-a",
+              surface: "dom",
+              anchor: "CTA",
+              comment: "Darken hover",
+              status: "addressed",
+              dom: {
+                route: "/tasks",
+                selector: "#cta-btn",
+                fallbackSelectors: [],
+              },
+            },
+          ],
+          resolutions: {
+            "pin-a": {
+              annotationId: "pin-a",
+              verdict: "fixed",
+              resolvedInRound: 2,
+              explanation: "Updated hover token.",
+            },
+          },
+        },
+      }),
+    });
+
+    const pinsLayer = sb.getShadowEl("pins-layer");
+    assert.equal(pinsLayer.children.length, 1);
+    pinsLayer.children[0].dispatchEvent({ type: "click" });
+
+    assert.equal(sb.getShadowEl("pin-popover").style.display, "block");
+    assert.match(sb.getShadowEl("pin-pop-head").textContent, /#1 · CTA \[addressed\]/);
+    assert.equal(sb.getShadowEl("pin-pop-comment").textContent, "Darken hover");
+    assert.equal(sb.getShadowEl("pin-pop-verdict").hidden, false);
+    assert.match(sb.getShadowEl("pin-pop-verdict").textContent, /fixed \(R2\): Updated hover token\./);
+
+    // Accept fix sends PATCH
+    sb.getShadowEl("pin-pop-accept").dispatchEvent({ type: "click" });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(sb.fetchCalls.length, 1);
+    assert.equal(sb.fetchCalls[0].init?.method, "PATCH");
+    assert.equal(sb.fetchCalls[0].url, "http://127.0.0.1:4444/api/sessions/my-sess/annotations/pin-a");
+    assert.deepEqual(JSON.parse(sb.fetchCalls[0].init!.body!), { status: "accepted" });
+    assert.match(sb.getShadowEl("pin-pop-head").textContent, /\[accepted\]/);
+
+    // Edit sends PATCH comment
+    sb.getShadowEl("pin-pop-edit").dispatchEvent({ type: "click" });
+    sb.getShadowEl("pin-pop-edit-text").value = "Darken hover further";
+    sb.getShadowEl("pin-pop-save-edit").dispatchEvent({ type: "click" });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(sb.fetchCalls.length, 2);
+    assert.deepEqual(JSON.parse(sb.fetchCalls[1].init!.body!), { comment: "Darken hover further" });
+    assert.equal(sb.getShadowEl("pin-pop-comment").textContent, "Darken hover further");
+
+    // Escape closes popover
+    sb.fireDoc("keydown", { key: "Escape", target: sb.body });
+    assert.equal(sb.getShadowEl("pin-popover").style.display, "none");
+
+    // Re-open and remove sends DELETE
+    pinsLayer.children[0].dispatchEvent({ type: "click" });
+    sb.getShadowEl("pin-pop-remove").dispatchEvent({ type: "click" });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(sb.fetchCalls.length, 3);
+    assert.equal(sb.fetchCalls[2].init?.method, "DELETE");
+    assert.equal(sb.getShadowEl("pin-popover").style.display, "none");
+    assert.equal(sb.getShadowEl("btn-pins").textContent, "Pins (0)");
+  });
 });

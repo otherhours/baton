@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -117,6 +118,42 @@ async function pickFreePort(): Promise<number> {
       const chosen = typeof addr === "object" && addr ? addr.port : 0;
       probe.close(() => resolvePort(chosen));
     });
+  });
+}
+
+async function waitForDecisionHttp(
+  urlStr: string,
+  token: string,
+): Promise<{ status: number; body: string }> {
+  const url = new URL(urlStr);
+  return await new Promise((resolveWait, rejectWait) => {
+    const req = httpRequest(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port,
+        path: `${url.pathname}${url.search}`,
+        method: "GET",
+        headers: { "x-baton-token": token },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          resolveWait({
+            status: res.statusCode ?? 500,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+        res.on("error", rejectWait);
+      },
+    );
+    // Avoid undici's default 300s headersTimeout while waiting for human review.
+    req.setTimeout(0);
+    req.on("error", rejectWait);
+    req.end();
   });
 }
 
@@ -516,19 +553,16 @@ export async function runCli(argv: string[]): Promise<number> {
   let decision: ReviewDecision;
   try {
     const waitQuery = waitTimeoutRaw ? `?timeout=${encodeURIComponent(waitTimeoutRaw)}` : "";
-    const waitRes = await fetch(`${sessionApiUrl}/wait${waitQuery}`, {
-      headers: { "x-baton-token": token },
-    });
+    const waitRes = await waitForDecisionHttp(`${sessionApiUrl}/wait${waitQuery}`, token);
     if (waitRes.status === 408) {
-      const timeoutPayload = await waitRes.text();
       console.error(`baton wait timed out after ${waitTimeoutRaw}s: ${displayUrl}`);
-      if (v.json) process.stdout.write(`${timeoutPayload}\n`);
+      if (v.json) process.stdout.write(`${waitRes.body}\n`);
       return 3;
     }
-    if (!waitRes.ok) {
-      throw new Error(`HTTP ${waitRes.status}: ${await waitRes.text()}`);
+    if (waitRes.status < 200 || waitRes.status >= 300) {
+      throw new Error(`HTTP ${waitRes.status}: ${waitRes.body}`);
     }
-    decision = (await waitRes.json()) as ReviewDecision;
+    decision = JSON.parse(waitRes.body) as ReviewDecision;
   } catch (err) {
     console.error(
       `baton wait interrupted: ${err instanceof Error ? err.message : String(err)}`,

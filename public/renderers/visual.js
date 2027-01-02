@@ -1,4 +1,5 @@
 import { esc } from "../markdown.js";
+import { computeDomPinNumbers } from "../state.js";
 
 export function renderVisual(root, state, ctx) {
   if (!state || !root) return;
@@ -23,13 +24,25 @@ export function renderVisual(root, state, ctx) {
   }
 
   const readOnly = Boolean(ctx.isReadOnly);
+  const pinNumbers = computeDomPinNumbers(state.annotations);
   const domPins = state.annotations.filter(
     (ann) => ann.surface === "dom" && typeof ann.xPct === "number" && typeof ann.yPct === "number",
   );
+  const pinNum = (pin, fallbackIdx) => pinNumbers.get(pin.id) ?? fallbackIdx + 1;
+  const beforeStale =
+    typeof v.beforeRound === "number" && v.beforeRound < state.roundNumber
+      ? ` <span class="chip pending round-stale-chip">from R${v.beforeRound}</span>`
+      : "";
+  const afterStale =
+    typeof v.afterRound === "number" && v.afterRound < state.roundNumber
+      ? ` <span class="chip pending round-stale-chip">from R${v.afterRound}</span>`
+      : "";
   const pinsHtml = domPins
     .map(
-      (pin, idx) =>
-        `<button type="button" class="pin-marker ${esc(pin.status)}" data-pin-id="${esc(pin.id)}" style="left:${pin.xPct}%;top:${pin.yPct}%" aria-label="Pin ${idx + 1}: ${esc(pin.comment)}" title="${esc(pin.comment)}">${idx + 1}</button>`,
+      (pin, idx) => {
+        const num = pinNum(pin, idx);
+        return `<button type="button" class="pin-marker ${esc(pin.status)}" data-pin-id="${esc(pin.id)}" style="left:${pin.xPct}%;top:${pin.yPct}%" aria-label="Pin ${num}: ${esc(pin.comment)}" title="${esc(pin.comment)}">${num}</button>`;
+      },
     )
     .join("");
   const draftPinHtml =
@@ -162,27 +175,27 @@ export function renderVisual(root, state, ctx) {
       stageHtml = `
         <div class="visual-grid">
           <div class="visual-frame">
-            <div class="visual-frame-head">Before</div>
+            <div class="visual-frame-head">Before${beforeStale}</div>
             <div class="pin-stage" data-pin-stage="1" data-pin-target="${esc(v.label)} (before)">
               <img src="${esc(v.beforeUrl)}" alt="Before" />
               ${domPins
                 .filter((p) => String(p.target).endsWith("(before)"))
                 .map((pin) => {
-                  const idx = domPins.indexOf(pin);
-                  return `<button type="button" class="pin-marker ${esc(pin.status)}" data-pin-id="${esc(pin.id)}" style="left:${pin.xPct}%;top:${pin.yPct}%" aria-label="Pin ${idx + 1}: ${esc(pin.comment)}" title="${esc(pin.comment)}">${idx + 1}</button>`;
+                  const num = pinNum(pin, domPins.indexOf(pin));
+                  return `<button type="button" class="pin-marker ${esc(pin.status)}" data-pin-id="${esc(pin.id)}" style="left:${pin.xPct}%;top:${pin.yPct}%" aria-label="Pin ${num}: ${esc(pin.comment)}" title="${esc(pin.comment)}">${num}</button>`;
                 })
                 .join("")}
             </div>
           </div>
           <div class="visual-frame">
-            <div class="visual-frame-head">After${readOnly ? "" : " (click to pin feedback)"}</div>
+            <div class="visual-frame-head">After${readOnly ? "" : " (click to pin feedback)"}${afterStale}</div>
             <div class="pin-stage" data-pin-stage="1" data-pin-target="${esc(v.label)}">
               <img src="${esc(v.afterUrl)}" alt="After" />
               ${domPins
                 .filter((p) => !String(p.target).endsWith("(before)"))
                 .map((pin) => {
-                  const idx = domPins.indexOf(pin);
-                  return `<button type="button" class="pin-marker ${esc(pin.status)}" data-pin-id="${esc(pin.id)}" style="left:${pin.xPct}%;top:${pin.yPct}%" aria-label="Pin ${idx + 1}: ${esc(pin.comment)}" title="${esc(pin.comment)}">${idx + 1}</button>`;
+                  const num = pinNum(pin, domPins.indexOf(pin));
+                  return `<button type="button" class="pin-marker ${esc(pin.status)}" data-pin-id="${esc(pin.id)}" style="left:${pin.xPct}%;top:${pin.yPct}%" aria-label="Pin ${num}: ${esc(pin.comment)}" title="${esc(pin.comment)}">${num}</button>`;
                 })
                 .join("")}
               ${draftPinHtml}
@@ -192,7 +205,7 @@ export function renderVisual(root, state, ctx) {
     } else {
       stageHtml = `
         <div class="visual-frame">
-          <div class="visual-frame-head">${esc(v.label)}${readOnly ? "" : " (click to pin feedback)"}</div>
+          <div class="visual-frame-head">${esc(v.label)}${readOnly ? "" : " (click to pin feedback)"}${v.afterUrl ? afterStale : beforeStale}</div>
           <div class="pin-stage" data-pin-stage="1" data-pin-target="${esc(v.label)}">
             <img src="${esc(primaryImgUrl)}" alt="${esc(v.label)}" />
             ${pinsHtml}

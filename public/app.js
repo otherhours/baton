@@ -18,6 +18,7 @@ import { renderVisual } from "./renderers/visual.js";
 import { renderWalkthrough } from "./renderers/walkthrough.js";
 import { createSseController, reduceSseEvent } from "./sse.js";
 import {
+  buildDiffRangeComposer,
   buildRenderContext,
   computeDefaultDiffScope,
   computeSettledDefaults,
@@ -150,7 +151,10 @@ function handleSseEvent(evt, es) {
     }
   }
   if (effects.hideOutput) ui.showOutput = false;
-  if (effects.clearComposer) ui.activeComposer = null;
+  if (effects.clearComposer) {
+    ui.activeComposer = null;
+    ui.diffSelection = null;
+  }
   if (effects.autoSelectTabIfNeeded && !ui.didAutoSelect) {
     ui.didAutoSelect = true;
     activateTab(pickInitialTab(ui.state));
@@ -202,9 +206,16 @@ async function saveActiveComposer() {
   if (!ui.activeComposer || isReadOnly()) return;
   const text = document.getElementById("composer-text")?.value?.trim();
   if (!text) return;
+  const {
+    rangeStartIdx: _start,
+    rangeEndIdx: _end,
+    rangeAnchorRowIdx: _anchor,
+    ...payload
+  } = ui.activeComposer;
   try {
-    await apiClient.postAnnotation(ui.currentSessionId, { ...ui.activeComposer, comment: text });
+    await apiClient.postAnnotation(ui.currentSessionId, { ...payload, comment: text });
     ui.activeComposer = null;
+    ui.diffSelection = null;
     renderAll();
     announce("Annotation saved.");
   } catch (err) {
@@ -326,6 +337,7 @@ document.addEventListener("keydown", async (event) => {
     }
     if (ui.activeComposer) {
       ui.activeComposer = null;
+      ui.diffSelection = null;
       renderAll();
       return;
     }
@@ -418,22 +430,85 @@ document.addEventListener("keydown", (event) => {
 });
 
 let draggingSlider = false;
+let diffDrag = null;
+
+function applyDiffDragHighlight(target, lo, hi) {
+  const fileEl = document.querySelector(`[data-diff-file="${CSS.escape(target)}"]`);
+  if (!fileEl) return;
+  fileEl.querySelectorAll("tr[data-diff-row-idx]").forEach((row) => {
+    const idx = Number.parseInt(row.dataset.diffRowIdx, 10);
+    row.classList.toggle("in-range", idx >= lo && idx <= hi);
+  });
+}
+
 document.addEventListener("pointerdown", (event) => {
-  if (!event.target?.closest?.("#slider-handle")) return;
-  event.preventDefault();
-  draggingSlider = true;
+  if (event.target?.closest?.("#slider-handle")) {
+    event.preventDefault();
+    draggingSlider = true;
+    return;
+  }
+  if (event.button !== 0 || event.shiftKey || isReadOnly()) return;
+  const row = event.target?.closest?.("tr[data-diff-target][data-diff-row-idx]");
+  if (!row) return;
+  const rowIdx = Number.parseInt(row.dataset.diffRowIdx, 10);
+  if (!Number.isInteger(rowIdx)) return;
+  diffDrag = {
+    target: row.dataset.diffTarget,
+    anchorRowIdx: rowIdx,
+    currentRowIdx: rowIdx,
+    moved: false,
+  };
 });
+
 window.addEventListener("pointermove", (event) => {
-  if (!draggingSlider) return;
-  const stage = document.querySelector("#visual-static .pin-stage");
-  if (!stage) return;
-  const next = computeSliderFromPointer(event.clientX, stage.getBoundingClientRect());
-  if (!next) return;
-  ui.sliderPct = next.sliderPct;
-  applySliderVisuals(ui.sliderPct, { leftPct: next.leftPct, scoped: true, syncInput: true });
+  if (draggingSlider) {
+    const stage = document.querySelector("#visual-static .pin-stage");
+    if (!stage) return;
+    const next = computeSliderFromPointer(event.clientX, stage.getBoundingClientRect());
+    if (!next) return;
+    ui.sliderPct = next.sliderPct;
+    applySliderVisuals(ui.sliderPct, { leftPct: next.leftPct, scoped: true, syncInput: true });
+    return;
+  }
+  if (!diffDrag) return;
+  const el = document.elementFromPoint?.(event.clientX, event.clientY);
+  const row = el?.closest?.("tr[data-diff-target][data-diff-row-idx]");
+  if (!row || row.dataset.diffTarget !== diffDrag.target) return;
+  const nextIdx = Number.parseInt(row.dataset.diffRowIdx, 10);
+  if (!Number.isInteger(nextIdx) || nextIdx === diffDrag.currentRowIdx) return;
+  diffDrag.currentRowIdx = nextIdx;
+  diffDrag.moved = nextIdx !== diffDrag.anchorRowIdx;
+  if (diffDrag.moved) {
+    window.getSelection?.()?.removeAllRanges?.();
+    const lo = Math.min(diffDrag.anchorRowIdx, diffDrag.currentRowIdx);
+    const hi = Math.max(diffDrag.anchorRowIdx, diffDrag.currentRowIdx);
+    applyDiffDragHighlight(diffDrag.target, lo, hi);
+  }
 });
+
 window.addEventListener("pointerup", () => {
   draggingSlider = false;
+  if (!diffDrag) return;
+  const drag = diffDrag;
+  diffDrag = null;
+  if (!drag.moved) return;
+  const file = ui.state?.diffFiles?.find((f) => f.path === drag.target);
+  if (!file) return;
+  const lo = Math.min(drag.anchorRowIdx, drag.currentRowIdx);
+  const hi = Math.max(drag.anchorRowIdx, drag.currentRowIdx);
+  ui.skipNextDiffClick = true;
+  setTimeout(() => {
+    ui.skipNextDiffClick = false;
+  }, 0);
+  ui.diffSelection = {
+    target: drag.target,
+    anchorRowIdx: drag.anchorRowIdx,
+    rangeStartIdx: lo,
+    rangeEndIdx: hi,
+  };
+  ui.activeComposer = buildDiffRangeComposer(file, lo, hi);
+  renderDiff(document.getElementById("tab-diff"), ui.state, renderContext());
+  document.getElementById("composer-text")?.focus();
 });
 
 sse.connect();

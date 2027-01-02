@@ -54,6 +54,8 @@ export interface SessionContext {
   afterAssetName?: string;
   beforeHash?: string;
   afterHash?: string;
+  beforeRound?: number;
+  afterRound?: number;
   beforeLabel?: string;
   afterLabel?: string;
   appUrl?: string;
@@ -65,8 +67,11 @@ export interface SessionContext {
   proxyUrl?: string;
   proxyError?: string;
   summaryOverride: ReviewSummary | null;
+  summaryRound?: number;
+  unknownResolutionIds: string[];
   phase: SessionPhase;
   lastDecision: ReviewDecision | null;
+  lastSubmittedToAgent?: boolean;
   sseClients: Set<ServerResponse>;
   waiters: Set<(decision: ReviewDecision) => void>;
   idleTimer?: NodeJS.Timeout;

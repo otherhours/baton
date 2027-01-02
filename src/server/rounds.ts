@@ -20,6 +20,7 @@ import {
   buildSnapshot,
   buildVisualArtifact,
   computeDeltaFromPrevious,
+  computeResolutionWarnings,
   loadPlanContent,
   resolveQuestionImages,
 } from "./snapshot.ts";
@@ -156,6 +157,29 @@ export function applySessionOptions(
       (hasExistingRound && ctx.phase !== "reviewing" && !body.clearDraft),
   );
 
+  if (body.clearDraft) {
+    host.store.deleteRounds(ctx.record.sessionId);
+    ctx.record.annotations = [];
+    ctx.record.resolutions = {};
+    ctx.record.draft = {
+      sessionId: ctx.record.sessionId,
+      annotations: [],
+      answers: {},
+      notes: "",
+    };
+    ctx.record.currentRound = 1;
+    ctx.currentDelta = null;
+    ctx.lastDecision = null;
+    ctx.record.lastDecision = null;
+    ctx.unknownResolutionIds = [];
+    ctx.record.unknownResolutionIds = [];
+  } else if (shouldAdvanceRound) {
+    ctx.record.currentRound += 1;
+    ctx.record.draft.notes = "";
+    ctx.unknownResolutionIds = [];
+    ctx.record.unknownResolutionIds = [];
+  }
+
   if (body.repoRoot?.trim()) {
     ctx.record.repoRoot = resolve(body.repoRoot.trim());
   }
@@ -175,15 +199,18 @@ export function applySessionOptions(
       ctx.beforeFile = full;
       ctx.beforeAssetName = asset.fileName;
       ctx.beforeHash = asset.hash;
+      ctx.beforeRound = ctx.record.currentRound;
       ctx.beforeLabel = body.beforePath.trim();
     } else {
       ctx.beforeFile = undefined;
       ctx.beforeAssetName = undefined;
       ctx.beforeHash = undefined;
+      ctx.beforeRound = undefined;
       ctx.beforeLabel = undefined;
     }
     ctx.record.beforeAssetName = ctx.beforeAssetName;
     ctx.record.beforeHash = ctx.beforeHash;
+    ctx.record.beforeRound = ctx.beforeRound;
     ctx.record.beforeLabel = ctx.beforeLabel;
   }
   if (body.afterPath !== undefined) {
@@ -193,15 +220,18 @@ export function applySessionOptions(
       ctx.afterFile = full;
       ctx.afterAssetName = asset.fileName;
       ctx.afterHash = asset.hash;
+      ctx.afterRound = ctx.record.currentRound;
       ctx.afterLabel = body.afterPath.trim();
     } else {
       ctx.afterFile = undefined;
       ctx.afterAssetName = undefined;
       ctx.afterHash = undefined;
+      ctx.afterRound = undefined;
       ctx.afterLabel = undefined;
     }
     ctx.record.afterAssetName = ctx.afterAssetName;
     ctx.record.afterHash = ctx.afterHash;
+    ctx.record.afterRound = ctx.afterRound;
     ctx.record.afterLabel = ctx.afterLabel;
   }
   if (body.appUrl !== undefined) {
@@ -217,50 +247,37 @@ export function applySessionOptions(
     ctx.record.liveMode = ctx.liveMode;
   }
   if (body.summary !== undefined) {
-    ctx.summaryOverride = body.summary;
-    ctx.record.summaryOverride = body.summary;
+    if (body.summary) {
+      ctx.summaryRound = ctx.record.currentRound;
+      ctx.summaryOverride = { ...body.summary, capturedInRound: ctx.record.currentRound };
+    } else {
+      ctx.summaryRound = undefined;
+      ctx.summaryOverride = null;
+    }
+    ctx.record.summaryRound = ctx.summaryRound;
+    ctx.record.summaryOverride = ctx.summaryOverride;
   }
 
-  if (body.clearDraft) {
-    host.store.deleteRounds(ctx.record.sessionId);
-    ctx.record.annotations = [];
-    ctx.record.resolutions = {};
-    ctx.record.draft = {
-      sessionId: ctx.record.sessionId,
-      annotations: [],
-      answers: {},
-      notes: "",
-    };
-    ctx.record.currentRound = 1;
-    ctx.currentDelta = null;
-    ctx.lastDecision = null;
-    ctx.record.lastDecision = null;
-  } else if (shouldAdvanceRound) {
-    ctx.record.currentRound += 1;
-    ctx.record.draft.notes = "";
-  }
-
+  const providedIds = new Set<string>();
   if (body.resolutions && body.resolutions.length > 0) {
-    const providedIds = new Set(body.resolutions.map((r) => r.annotationId));
+    for (const r of body.resolutions) providedIds.add(r.annotationId);
     const { unknownIds } = applyResolutionsInternal(host, ctx, body.resolutions);
     if (unknownIds.length > 0) {
-      resolutionWarnings.push(
-        `Ignored unknown annotation ID(s): ${unknownIds.join(", ")}`,
-      );
-    }
-    const missingIds = findMissingResolutionIds(
-      ctx.record.annotations,
-      ctx.record.currentRound,
-      providedIds,
-    );
-    if (missingIds.length > 0) {
-      resolutionWarnings.push(
-        `Missing verdict(s) for open carried-over annotation ID(s): ${missingIds.join(", ")}`,
-      );
+      ctx.unknownResolutionIds = unknownIds;
+      ctx.record.unknownResolutionIds = [...unknownIds];
     }
   }
+  if (ctx.record.currentRound > 1) {
+    for (const res of Object.values(ctx.record.resolutions)) {
+      if (res.resolvedInRound === ctx.record.currentRound) {
+        providedIds.add(res.annotationId);
+      }
+    }
+  }
+  resolutionWarnings.push(...computeResolutionWarnings(ctx, providedIds));
 
   ctx.phase = "reviewing";
+  ctx.lastSubmittedToAgent = undefined;
   ctx.record.phase = ctx.phase;
   host.setLastActiveSessionId(ctx.record.sessionId);
   host.store.saveSession(ctx.record);
@@ -283,11 +300,15 @@ export async function persistCurrentRound(
   const diff = await loadDiff(ctx.record.repoRoot, ctx.explicitBaseRef);
   ctx.lastDiff = diff;
   const visual = buildVisualArtifact(host, ctx);
-  const summary =
-    ctx.summaryOverride ??
-    deriveSummaryFromDiff(diff.files, diff.resolvedBaseRef, parsedPlan.questions, visual);
+  const summary = ctx.summaryOverride
+    ? { ...ctx.summaryOverride, capturedInRound: ctx.summaryRound ?? ctx.summaryOverride.capturedInRound }
+    : {
+        ...deriveSummaryFromDiff(diff.files, diff.resolvedBaseRef, parsedPlan.questions, visual),
+        capturedInRound: ctx.record.currentRound,
+      };
   const deltaFromPrevious = computeDeltaFromPrevious(host, ctx, diff);
   ctx.currentDelta = deltaFromPrevious;
+  const resolutionWarnings = computeResolutionWarnings(ctx);
 
   const existingRound = host.store.loadRound(ctx.record.sessionId, ctx.record.currentRound);
   const roundRecord: ReviewRound = {
@@ -306,7 +327,8 @@ export async function persistCurrentRound(
     resolutions: Object.values(ctx.record.resolutions).filter(
       (r) => r.resolvedInRound === ctx.record.currentRound,
     ),
+    resolutionWarnings: resolutionWarnings.length > 0 ? resolutionWarnings : undefined,
     deltaFromPrevious: deltaFromPrevious ?? undefined,
   };
-  host.store.saveRound(ctx.record.sessionId, roundRecord, diff.rawPatch);
+  host.store.saveRound(ctx.record.sessionId, roundRecord, diff.rawPatch, planLoaded.markdown);
 }

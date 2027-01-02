@@ -3,7 +3,7 @@ import { getVisibleDiffFiles, renderDiff } from "./renderers/diff.js";
 import { renderPlan } from "./renderers/plan.js";
 import { renderTray } from "./renderers/tray.js";
 import { renderWalkthrough } from "./renderers/walkthrough.js";
-import { getApproveConfirmationMessage } from "./state.js";
+import { buildDiffRangeComposer, getApproveConfirmationMessage } from "./state.js";
 import {
   announce,
   clearToast,
@@ -147,16 +147,50 @@ export function createClickHandler({
       return;
     }
 
+    const toggleDeltaBtn = event.target.closest("[data-toggle-delta-file]");
+    if (toggleDeltaBtn) {
+      const filePath = toggleDeltaBtn.dataset.toggleDeltaFile;
+      const expanded = ui.expandedDeltaFiles ?? new Set();
+      ui.expandedDeltaFiles = expanded;
+
+      if (expanded.has(filePath)) {
+        expanded.delete(filePath);
+      } else {
+        expanded.add(filePath);
+      }
+
+      renderDiff(document.getElementById("tab-diff"), ui.state, renderContext());
+      return;
+    }
+
     const jumpFileBtn = event.target.closest("[data-jump-file]");
     if (jumpFileBtn) {
       const filePath = jumpFileBtn.dataset.jumpFile;
+      const lineNum = jumpFileBtn.dataset.jumpLine ? Number.parseInt(jumpFileBtn.dataset.jumpLine, 10) : null;
+      const isEvidenceJump = Boolean(jumpFileBtn.dataset.jumpEvidenceDiff);
+      let needsRender = false;
       if (!getVisibleDiffFiles(ui.state, ui.diffScope).some((f) => f.path === filePath)) {
         ui.diffScope = "all";
         ui.diffScopeUserChosen = true;
+        needsRender = true;
+      }
+      if (isEvidenceJump && lineNum && ui.diffScope === "delta") {
+        if (!ui.expandedDeltaFiles) ui.expandedDeltaFiles = new Set();
+        if (!ui.expandedDeltaFiles.has(filePath)) {
+          ui.expandedDeltaFiles.add(filePath);
+          needsRender = true;
+        }
+      }
+      if (needsRender) {
         renderDiff(document.getElementById("tab-diff"), ui.state, renderContext());
       }
       activateTab("diff");
-      flashEl(document.querySelector(`[data-diff-file="${CSS.escape(filePath)}"]`));
+      const fileEl = document.querySelector(`[data-diff-file="${CSS.escape(filePath)}"]`);
+      const lineEl =
+        lineNum && fileEl
+          ? fileEl.querySelector(`tr[data-diff-line-num="${lineNum}"]`)
+          : null;
+      flashEl(lineEl || fileEl);
       return;
     }
 
@@ -364,8 +398,36 @@ export function createClickHandler({
 
     const diffRow = event.target.closest("[data-diff-target]");
     if (diffRow) {
+      if (ui.skipNextDiffClick) {
+        ui.skipNextDiffClick = false;
+        return;
+      }
       lastComposerTrigger = diffRow;
-      ui.activeComposer = buildDiffComposer(diffRow.dataset);
+      const target = diffRow.dataset.diffTarget;
+      const rowIdxRaw = diffRow.dataset.diffRowIdx;
+      const rowIdx = rowIdxRaw !== undefined ? Number.parseInt(rowIdxRaw, 10) : NaN;
+      const file = ui.state?.diffFiles?.find((f) => f.path === target);
+
+      if (file && Number.isInteger(rowIdx)) {
+        const hasAnchor =
+          event.shiftKey &&
+          ui.diffSelection &&
+          ui.diffSelection.target === target &&
+          Number.isInteger(ui.diffSelection.anchorRowIdx);
+        const startIdx = hasAnchor ? ui.diffSelection.anchorRowIdx : rowIdx;
+        const lo = Math.min(startIdx, rowIdx);
+        const hi = Math.max(startIdx, rowIdx);
+        ui.diffSelection = {
+          target,
+          anchorRowIdx: startIdx,
+          rangeStartIdx: lo,
+          rangeEndIdx: hi,
+        };
+        ui.activeComposer = buildDiffRangeComposer(file, startIdx, rowIdx);
+      } else {
+        ui.diffSelection = null;
+        ui.activeComposer = buildDiffComposer(diffRow.dataset);
+      }
       renderDiff(document.getElementById("tab-diff"), ui.state, renderContext());
       document.getElementById("composer-text")?.focus();
       return;
@@ -403,6 +465,7 @@ export function createClickHandler({
 
     if (event.target.id === "composer-cancel") {
       ui.activeComposer = null;
+      ui.diffSelection = null;
       renderAll();
       lastComposerTrigger?.focus?.();
       lastComposerTrigger = null;
@@ -442,6 +505,7 @@ export function createClickHandler({
                   xPct: removed.xPct,
                   yPct: removed.yPct,
                   diffLineStart: removed.diffLineStart,
+                  diffLineEnd: removed.diffLineEnd,
                   diffLineText: removed.diffLineText,
                   dom: removed.dom,
                   source: removed.source,
@@ -469,7 +533,11 @@ export function createClickHandler({
           clearToast();
           renderTray(ui.state, renderContext());
           if (decision === "annotated") {
-            showToast("Feedback sent. Waiting for the agent to apply edits.");
+            const msg =
+              ui.state?.lastSubmittedToAgent === false
+                ? "Feedback saved (no agent listening). Use Copy Agent Prompt to share it."
+                : "Feedback sent. Waiting for the agent to apply edits.";
+            showToast(msg);
           } else if (decision === "approved") {
             showToast("Round approved.");
           } else {

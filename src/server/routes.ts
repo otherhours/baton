@@ -223,11 +223,15 @@ export async function handleSessionApi(
     const timeoutSec = timeoutSecRaw ? Number.parseFloat(timeoutSecRaw) : 0;
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
+    const notifyWaiters = () => {
+      host.broadcast(ctx, { type: "waiter_changed", agentListening: ctx.waiters.size > 0 });
+    };
     const finish = (decision: ReviewDecision) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       ctx.waiters.delete(finish);
+      notifyWaiters();
       sendJson(res, 200, decision, corsOrigin);
     };
     if (Number.isFinite(timeoutSec) && timeoutSec > 0) {
@@ -235,6 +239,7 @@ export async function handleSessionApi(
         if (settled) return;
         settled = true;
         ctx.waiters.delete(finish);
+        notifyWaiters();
         sendJson(
           res,
           408,
@@ -250,11 +255,13 @@ export async function handleSessionApi(
       timer.unref?.();
     }
     ctx.waiters.add(finish);
+    notifyWaiters();
     res.on("close", () => {
       if (!settled && !res.writableEnded) {
         settled = true;
         if (timer) clearTimeout(timer);
         ctx.waiters.delete(finish);
+        notifyWaiters();
       }
     });
     return;
@@ -418,6 +425,13 @@ export async function handleSessionApi(
     const body = await readJsonBody<unknown>(req);
     const items = normalizeResolutions(body);
     const result = applyResolutionsInternal(host, ctx, items);
+    if (result.unknownIds.length > 0) {
+      ctx.unknownResolutionIds = result.unknownIds;
+      ctx.record.unknownResolutionIds = [...result.unknownIds];
+      host.store.saveSession(ctx.record);
+    }
+    const snap = await buildSnapshot(host, ctx);
+    host.broadcast(ctx, { type: "session_updated", session: snap });
     sendJson(res, 200, result, corsOrigin);
     return;
   }
@@ -525,12 +539,14 @@ export async function handleSessionApi(
       notes: decision.notes,
     });
 
+    const agentListening = ctx.waiters.size > 0;
     ctx.lastDecision = decision;
+    ctx.lastSubmittedToAgent = agentListening;
     ctx.phase = nextPhaseFor(decision);
     ctx.record.lastDecision = decision;
     ctx.record.phase = ctx.phase;
     host.store.saveSession(ctx.record);
-    host.broadcast(ctx, { type: "submitted", decision, phase: ctx.phase });
+    host.broadcast(ctx, { type: "submitted", decision, phase: ctx.phase, agentListening });
     host.broadcastSessionsChanged();
 
     if (!host.once) {
@@ -575,8 +591,11 @@ export async function handleSessionApi(
     ctx.record.currentRound = 1;
     ctx.record.lastDecision = null;
     ctx.record.phase = "reviewing";
+    ctx.record.unknownResolutionIds = [];
+    ctx.unknownResolutionIds = [];
     ctx.currentDelta = null;
     ctx.lastDecision = null;
+    ctx.lastSubmittedToAgent = undefined;
     ctx.phase = "reviewing";
     host.store.saveSession(ctx.record);
     await persistCurrentRound(host, ctx);

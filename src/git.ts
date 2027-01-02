@@ -4,7 +4,12 @@ import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { parseUnifiedDiff } from "./parsePlan.ts";
-import type { DiffFile, RoundFileDelta } from "./protocol.ts";
+import type {
+  DiffFile,
+  RoundDeltaLine,
+  RoundFileDelta,
+  RoundFileDeltaPreview,
+} from "./protocol.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -377,8 +382,160 @@ export function computeRoundFileDeltas(
   return deltas;
 }
 
-export interface RoundFileDeltaPreview extends RoundFileDelta {
-  patchDelta: string;
+export type { RoundFileDeltaPreview };
+
+const MAX_DELTA_PREVIEW_LINES = 120;
+
+/**
+ * Builds clean, ordered round-over-round diff lines with true visual polarity:
+ * - `+` in curr (not in prev)  => added line (`add`)
+ * - `-` in curr (not in prev)  => deleted base line (`del`)
+ * - `+` in prev (not in curr)  => removed R(n-1) addition (`del`)
+ * - `-` in prev (not in curr)  => restored base line (`add`)
+ */
+function buildSemanticDeltaLines(
+  prevFile: DiffFile | undefined,
+  currFile: DiffFile | undefined,
+  fromRoundLabel = "previous round",
+): {
+  deltaLines: RoundDeltaLine[];
+  deltaTruncated: boolean;
+  deltaAddedLines: number;
+  deltaRemovedLines: number;
+} {
+  if (!prevFile && currFile) {
+    const raw: RoundDeltaLine[] = currFile.lines.map((line) => ({
+      kind: line.kind === "hunk" ? "hunk" : line.kind,
+      text: line.text,
+      oldLine: line.oldLine,
+      newLine: line.newLine,
+    }));
+    return {
+      deltaLines: raw.slice(0, MAX_DELTA_PREVIEW_LINES),
+      deltaTruncated: raw.length > MAX_DELTA_PREVIEW_LINES,
+      deltaAddedLines: currFile.lines.filter((l) => l.kind === "add").length,
+      deltaRemovedLines: currFile.lines.filter((l) => l.kind === "del").length,
+    };
+  }
+
+  if (prevFile && !currFile) {
+    const raw: RoundDeltaLine[] = [
+      { kind: "hunk", text: `Removed from diff since ${fromRoundLabel}.` },
+      ...prevFile.lines
+        .filter((l) => l.kind === "add" || l.kind === "del")
+        .map((l): RoundDeltaLine => ({
+          kind: l.kind === "add" ? "del" : "add",
+          text: l.text,
+          oldLine: l.oldLine,
+          newLine: l.newLine,
+          note: l.kind === "del" ? "restored" : undefined,
+        })),
+    ];
+    const deltaAddedLines = raw.filter((l) => l.kind === "add").length;
+    const deltaRemovedLines = raw.filter((l) => l.kind === "del").length;
+    return {
+      deltaLines: raw.slice(0, MAX_DELTA_PREVIEW_LINES),
+      deltaTruncated: raw.length > MAX_DELTA_PREVIEW_LINES,
+      deltaAddedLines,
+      deltaRemovedLines,
+    };
+  }
+
+  const prevCounts = new Map<string, number>();
+  for (const s of serializeFileLines(prevFile!)) {
+    prevCounts.set(s, (prevCounts.get(s) ?? 0) + 1);
+  }
+  const currCounts = new Map<string, number>();
+  for (const s of serializeFileLines(currFile!)) {
+    currCounts.set(s, (currCounts.get(s) ?? 0) + 1);
+  }
+
+  const remainingPrev = new Map(prevCounts);
+  const currNewLines: RoundDeltaLine[] = [];
+  for (const line of currFile!.lines) {
+    if (line.kind !== "add" && line.kind !== "del") continue;
+    const key = line.kind === "add" ? `+${line.text}` : `-${line.text}`;
+    const c = remainingPrev.get(key) ?? 0;
+    if (c > 0) {
+      remainingPrev.set(key, c - 1);
+      continue;
+    }
+    currNewLines.push({
+      kind: line.kind,
+      text: line.text,
+      oldLine: line.oldLine,
+      newLine: line.newLine,
+    });
+  }
+
+  const remainingCurr = new Map(currCounts);
+  const prevRemovedLines: RoundDeltaLine[] = [];
+  for (const line of prevFile!.lines) {
+    if (line.kind !== "add" && line.kind !== "del") continue;
+    const key = line.kind === "add" ? `+${line.text}` : `-${line.text}`;
+    const c = remainingCurr.get(key) ?? 0;
+    if (c > 0) {
+      remainingCurr.set(key, c - 1);
+      continue;
+    }
+    prevRemovedLines.push({
+      kind: line.kind === "add" ? "del" : "add",
+      text: line.text,
+      oldLine: line.oldLine,
+      newLine: line.newLine,
+      note: line.kind === "del" ? "restored" : `from ${fromRoundLabel}`,
+    });
+  }
+
+  // Interleave replaced lines cleanly when both sides changed at once
+  const combined: RoundDeltaLine[] = [];
+  if (prevRemovedLines.length > 0 && currNewLines.length > 0) {
+    combined.push({ kind: "hunk", text: `Changed since ${fromRoundLabel}` });
+  }
+  if (
+    prevRemovedLines.length === 1 &&
+    currNewLines.length === 1 &&
+    prevRemovedLines[0].kind === "del" &&
+    currNewLines[0].kind === "add"
+  ) {
+    combined.push(prevRemovedLines[0], currNewLines[0]);
+  } else {
+    if (prevRemovedLines.length > 0) {
+      if (currNewLines.length > 0) {
+        combined.push({ kind: "hunk", text: `Removed or reverted from ${fromRoundLabel}` });
+      }
+      combined.push(...prevRemovedLines);
+    }
+    if (currNewLines.length > 0) {
+      if (prevRemovedLines.length > 0) {
+        combined.push({ kind: "hunk", text: "New or updated in current round" });
+      }
+      combined.push(...currNewLines);
+    }
+  }
+
+  if (combined.length === 0) {
+    return {
+      deltaLines: [{ kind: "hunk", text: "Lines reordered (same additions/removals)." }],
+      deltaTruncated: false,
+      deltaAddedLines: 0,
+      deltaRemovedLines: 0,
+    };
+  }
+
+  const deltaAddedLines =
+    prevRemovedLines.filter((l) => l.kind === "add").length +
+    currNewLines.filter((l) => l.kind === "add").length;
+  const deltaRemovedLines =
+    prevRemovedLines.filter((l) => l.kind === "del").length +
+    currNewLines.filter((l) => l.kind === "del").length;
+
+  return {
+    deltaLines: combined.slice(0, MAX_DELTA_PREVIEW_LINES),
+    deltaTruncated: combined.length > MAX_DELTA_PREVIEW_LINES,
+    deltaAddedLines,
+    deltaRemovedLines,
+  };
 }
 
 export function computeRoundFileDeltaPreviews(
@@ -386,6 +543,8 @@ export function computeRoundFileDeltaPreviews(
   currentFiles: DiffFile[],
 ): RoundFileDeltaPreview[] {
   const prevFiles = parseUnifiedDiff(prevPatchText);
+  const prevFileMap = new Map(prevFiles.map((f) => [f.path, f]));
+  const currFileMap = new Map(currentFiles.map((f) => [f.path, f]));
   const prevMap = new Map(prevFiles.map((f) => [f.path, serializeFileLines(f)]));
   const currMap = new Map(currentFiles.map((f) => [f.path, serializeFileLines(f)]));
   const allPaths = [...new Set([...prevMap.keys(), ...currMap.keys()])].sort();
@@ -395,23 +554,29 @@ export function computeRoundFileDeltaPreviews(
   for (const path of allPaths) {
     const prev = prevMap.get(path);
     const curr = currMap.get(path);
+    const prevFile = prevFileMap.get(path);
+    const currFile = currFileMap.get(path);
     if (!prev && curr) {
+      const semantic = buildSemanticDeltaLines(undefined, currFile);
       deltas.push({
         path,
         status: "added",
         addedLines: curr.filter((l) => l.startsWith("+")).length,
         removedLines: curr.filter((l) => l.startsWith("-")).length,
         patchDelta: curr.slice(0, 60).join("\n"),
+        ...semantic,
       });
       continue;
     }
     if (prev && !curr) {
+      const semantic = buildSemanticDeltaLines(prevFile, undefined);
       deltas.push({
         path,
         status: "removed",
         addedLines: 0,
         removedLines: prev.length,
         patchDelta: "Removed from diff since previous round.",
+        ...semantic,
       });
       continue;
     }
@@ -424,10 +589,15 @@ export function computeRoundFileDeltaPreviews(
         addedLines: 0,
         removedLines: 0,
         patchDelta: "",
+        deltaLines: [],
+        deltaTruncated: false,
+        deltaAddedLines: 0,
+        deltaRemovedLines: 0,
       });
       continue;
     }
     const { added, removed } = multisetLineDelta(prevLines, currLines);
+    const semantic = buildSemanticDeltaLines(prevFile, currFile);
     const previewLines =
       added.length === 0 && removed.length === 0
         ? ["Lines reordered (same additions/removals)."]
@@ -441,6 +611,7 @@ export function computeRoundFileDeltaPreviews(
       addedLines: added.length,
       removedLines: removed.length,
       patchDelta: previewLines.join("\n"),
+      ...semantic,
     });
   }
 
