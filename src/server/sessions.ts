@@ -128,6 +128,8 @@ export function createSessionRegistry(opts: SessionRegistryOptions): SessionRegi
       afterAssetName: record.afterAssetName,
       beforeHash: record.beforeHash,
       afterHash: record.afterHash,
+      beforeRound: record.beforeRound,
+      afterRound: record.afterRound,
       beforeLabel: record.beforeLabel,
       afterLabel: record.afterLabel,
       appUrl: record.appUrl,
@@ -137,6 +139,10 @@ export function createSessionRegistry(opts: SessionRegistryOptions): SessionRegi
       authCookieWarning: false,
       liveMode: record.liveMode ?? "iframe",
       summaryOverride: record.summaryOverride ?? null,
+      summaryRound: record.summaryRound,
+      unknownResolutionIds: Array.isArray(record.unknownResolutionIds)
+        ? [...record.unknownResolutionIds]
+        : [],
       phase: record.phase ?? "reviewing",
       lastDecision: record.lastDecision ?? null,
       sseClients: new Set(),

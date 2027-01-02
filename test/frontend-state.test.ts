@@ -28,13 +28,17 @@ import {
 } from "../public/liveFrame.js";
 import { reduceSseEvent } from "../public/sse.js";
 import {
+  buildDiffRangeComposer,
   buildRenderContext,
   computeDefaultDiffScope,
+  computeDomPinNumbers,
   computeSettledDefaults,
   createInitialUiState,
   getApproveConfirmationMessage,
   getPhaseTag,
   isReadOnly,
+  isRowInDiffRange,
+  parseEvidenceDiffRef,
   pickInitialTab,
   resetUiStateForSessionSwitch,
   stepCursor,
@@ -152,6 +156,69 @@ describe("public/state.js", () => {
     assert.equal(ui.didAutoSelect, false);
     assert.equal(ui.annCursor, -1);
     assert.equal(ui.fileCursor, -1);
+    assert.equal(ui.expandedDeltaFiles.size, 0);
+
+    const pinNums = computeDomPinNumbers([
+      { id: "d1", surface: "diff" },
+      { id: "m1", surface: "dom" },
+      { id: "p1", surface: "plan" },
+      { id: "m2", surface: "dom" },
+    ]);
+    assert.equal(pinNums.get("m1"), 1);
+    assert.equal(pinNums.get("m2"), 2);
+    assert.equal(pinNums.has("d1"), false);
+
+    assert.deepEqual(parseEvidenceDiffRef("src/app.ts:42"), { file: "src/app.ts", line: 42 });
+    assert.deepEqual(parseEvidenceDiffRef("src/app.ts:10-20"), { file: "src/app.ts", line: 10 });
+    assert.deepEqual(parseEvidenceDiffRef("src/app.ts"), { file: "src/app.ts", line: null });
+    assert.equal(parseEvidenceDiffRef("  "), null);
+
+    const sampleFile = {
+      path: "src/app.ts",
+      lines: [
+        { kind: "hunk", text: "@@ -1,2 +1,3 @@" },
+        { kind: "del", oldLine: 1, text: "const oldA = 1;" },
+        { kind: "del", oldLine: 2, text: "const oldB = 2;" },
+        { kind: "add", newLine: 1, text: "const newA = 1;" },
+        { kind: "add", newLine: 2, text: "const newB = 2;" },
+        { kind: "add", newLine: 3, text: "const newC = 3;" },
+      ],
+    };
+
+    // Single line collapses to line N with no diffLineEnd
+    const single = buildDiffRangeComposer(sampleFile, 3, 3);
+    assert.equal(single.anchor, "line 1");
+    assert.equal(single.diffLineStart, 1);
+    assert.equal(single.diffLineEnd, undefined);
+    assert.equal(single.side, "new");
+
+    // Reverse range (5 -> 3) computes lines 1-3 and anchors at row 5
+    const multi = buildDiffRangeComposer(sampleFile, 5, 3);
+    assert.equal(multi.anchor, "lines 1-3");
+    assert.equal(multi.diffLineStart, 1);
+    assert.equal(multi.diffLineEnd, 3);
+    assert.equal(multi.side, "new");
+    assert.equal(multi.rangeStartIdx, 3);
+    assert.equal(multi.rangeEndIdx, 5);
+    assert.equal(multi.rangeAnchorRowIdx, 5);
+    assert.match(multi.diffLineText, /newA[\s\S]*newB[\s\S]*newC/);
+
+    // All-deletion range uses side "old"
+    const delRange = buildDiffRangeComposer(sampleFile, 1, 2);
+    assert.equal(delRange.side, "old");
+    assert.equal(delRange.anchor, "lines 1-2");
+    assert.equal(delRange.diffLineStart, 1);
+    assert.equal(delRange.diffLineEnd, 2);
+
+    // Mixed del + add range uses side "new" and ignores hunk row
+    const mixed = buildDiffRangeComposer(sampleFile, 0, 4);
+    assert.equal(mixed.side, "new");
+    assert.equal(mixed.diffLineStart, 1);
+    assert.equal(mixed.diffLineEnd, 2);
+
+    assert.equal(isRowInDiffRange(multi, "src/app.ts", 4), true);
+    assert.equal(isRowInDiffRange(multi, "src/app.ts", 2), false);
+    assert.equal(isRowInDiffRange(multi, "other.ts", 4), false);
   });
 });
 

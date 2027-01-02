@@ -392,9 +392,10 @@ describe("UI renderers — walkthrough, plan, tray, diff, visual", () => {
           { id: "ann-2", surface: "diff", target: "a.ts", anchor: "line 2", status: "accepted", comment: "ok" },
         ],
         resolutions: {
-          "ann-1": { annotationId: "ann-1", verdict: "fixed", explanation: `Fixed ${xss}`, evidence: { kind: "diff", ref: xss, note: xss } },
+          "ann-1": { annotationId: "ann-1", verdict: "fixed", explanation: `Fixed ${xss}`, evidence: { kind: "diff", ref: `src/a.ts:12`, note: xss } },
           "ann-2": { annotationId: "ann-2", verdict: "fixed", explanation: "Already accepted" },
         },
+        resolutionWarnings: [`Missing verdict for ann-9 ${xss}`],
       },
       {
         isReadOnly: false,
@@ -406,9 +407,24 @@ describe("UI renderers — walkthrough, plan, tray, diff, visual", () => {
     assert.match(root.innerHTML, /Since Round 1:/);
     assert.match(root.innerHTML, /1 file changed/);
     assert.match(root.innerHTML, /data-show-round-diff="1"/);
+    assert.match(root.innerHTML, /Missing verdict for ann-9/);
+    assert.match(root.innerHTML, /data-jump-evidence-diff="1" data-jump-file="src\/a\.ts" data-jump-line="12"/);
     assert.match(root.innerHTML, /class="mock-composer"/);
     assert.match(root.innerHTML, /data-ann-status="accepted" data-ann-id="ann-1"/);
     assert.equal(root.innerHTML.includes(`data-ann-status="accepted" data-ann-id="ann-2"`), false);
+
+    // Reused summary from an earlier round is flagged explicitly
+    renderWalkthrough(
+      root,
+      {
+        roundNumber: 3,
+        summary: { source: "agent", capturedInRound: 1, headline: "Old", changes: [], risks: [] },
+        annotations: [],
+        resolutions: {},
+      },
+      { isReadOnly: false },
+    );
+    assert.match(root.innerHTML, /Reused from R1/);
 
     // Read-only disables buttons and hides composer
     renderWalkthrough(
@@ -646,10 +662,20 @@ describe("UI renderers — walkthrough, plan, tray, diff, visual", () => {
       assert.match(bannerEl.innerHTML, /Feedback sent/);
       assert.equal(listEl.innerHTML.includes(validCrop), true);
       assert.equal(listEl.innerHTML.includes(badCrop), false);
+      assert.match(listEl.innerHTML, /class="pin-num-badge"/);
       assert.match(listEl.innerHTML, /id="edit-ann-text"/);
       assert.equal(outputEl.hidden, false);
       assertNoRawXss(listEl.innerHTML, "tray list");
       assertNoRawXss(outputEl.innerHTML, "tray output");
+
+      // When no agent waiter was connected, tray stays honest and offers Copy Agent Prompt
+      renderTray(
+        { ...state, lastSubmittedToAgent: false },
+        { isReadOnly: false, trayFilter: "all", showOutput: false },
+      );
+      assert.equal(phasePill.textContent, "Round 2 · Feedback saved");
+      assert.match(bannerEl.innerHTML, /no agent is listening/);
+      assert.match(bannerEl.innerHTML, /Copy Agent Prompt/);
 
       // Read-only disables buttons and hides edit composer
       renderTray(state, {
@@ -750,6 +776,115 @@ describe("UI renderers — walkthrough, plan, tray, diff, visual", () => {
       { isReadOnly: false, diffScope: "delta" },
     );
     assert.match(root.innerHTML, /No files changed since the previous round/);
+
+    // Compact deltaLines render with toggle when fileDeltaPreviews is present
+    renderDiff(
+      root,
+      {
+        ...state,
+        deltaFromPrevious: {
+          fromRound: 1,
+          filesChangedSinceLastRound: [{ path: "changed.ts", status: "modified", addedLines: 1, removedLines: 1 }],
+          fileDeltaPreviews: [
+            {
+              path: "changed.ts",
+              status: "modified",
+              addedLines: 1,
+              removedLines: 1,
+              patchDelta: "removed: +old\nadded: +new",
+              deltaLines: [
+                { kind: "del", text: "+const oldVal = 1;" },
+                { kind: "add", text: "+const newVal = 2;" },
+              ],
+            },
+          ],
+        },
+      },
+      { isReadOnly: false, diffScope: "delta", expandedDeltaFiles: new Set() },
+    );
+    assert.match(root.innerHTML, /Changed since Round 1:/);
+    assert.match(root.innerHTML, /data-toggle-delta-file="changed\.ts"/);
+    assert.match(root.innerHTML, /Show full vs main/);
+
+    // Expanding shows full file diff table
+    renderDiff(
+      root,
+      {
+        ...state,
+        deltaFromPrevious: {
+          fromRound: 1,
+          filesChangedSinceLastRound: [{ path: "changed.ts", status: "modified", addedLines: 1, removedLines: 1 }],
+          fileDeltaPreviews: [
+            {
+              path: "changed.ts",
+              status: "modified",
+              addedLines: 1,
+              removedLines: 1,
+              patchDelta: "removed: +old\nadded: +new",
+              deltaLines: [{ kind: "add", text: "+const newVal = 2;" }],
+            },
+          ],
+        },
+      },
+      { isReadOnly: false, diffScope: "delta", expandedDeltaFiles: new Set(["changed.ts"]) },
+    );
+    assert.match(root.innerHTML, /Delta vs R1/);
+    assert.match(root.innerHTML, /data-inline-ann="da-1"/);
+
+    // Multi-line range annotation highlights covered rows and mounts below diffLineEnd
+    const rangeState = {
+      roundNumber: 1,
+      resolvedBaseRef: "main",
+      diffFiles: [
+        {
+          path: "range.ts",
+          status: "modified",
+          lines: [
+            { kind: "hunk", text: "@@ -1,3 +1,3 @@" },
+            { kind: "add", newLine: 1, text: "const x = 1;" },
+            { kind: "add", newLine: 2, text: "const y = 2;" },
+            { kind: "add", newLine: 3, text: "const z = 3;" },
+          ],
+        },
+      ],
+      annotations: [
+        {
+          id: "ra-1",
+          surface: "diff",
+          target: "range.ts",
+          anchor: "lines 1-3",
+          side: "new",
+          diffLineStart: 1,
+          diffLineEnd: 3,
+          status: "open",
+          source: "webview",
+          comment: "Combine these declarations",
+        },
+      ],
+      resolutions: {},
+    };
+    renderDiff(root, rangeState, {
+      isReadOnly: false,
+      diffScope: "all",
+      diffSelection: {
+        target: "range.ts",
+        rangeStartIdx: 1,
+        rangeEndIdx: 2,
+      },
+      activeComposer: {
+        surface: "diff",
+        target: "range.ts",
+        anchor: "lines 1-2",
+        side: "new",
+        rangeStartIdx: 1,
+        rangeEndIdx: 2,
+        rangeAnchorRowIdx: 2,
+      },
+      renderComposer: () => `<div class="range-composer"></div>`,
+    });
+    assert.match(root.innerHTML, /class="add commentable has-ann in-range"/);
+    assert.match(root.innerHTML, /class="range-composer"/);
+    assert.match(root.innerHTML, /data-inline-ann="ra-1"/);
   });
 
   it("visual.js keeps live iframe mounted across re-renders, switches modes/viewports, and escapes XSS", async () => {
@@ -798,6 +933,7 @@ describe("UI renderers — walkthrough, plan, tray, diff, visual", () => {
     assert.match(staticEl.innerHTML, /No screenshot or live app attached yet/);
 
     const liveState = {
+      roundNumber: 2,
       visual: {
         label: `Home ${xss}`,
         appUrl: "http://localhost:3000",
@@ -806,6 +942,8 @@ describe("UI renderers — walkthrough, plan, tray, diff, visual", () => {
         authCookieWarning: true,
         beforeUrl: "/api/sessions/s/asset?ref=before.png",
         afterUrl: "/api/sessions/s/asset?ref=after.png",
+        beforeRound: 1,
+        afterRound: 2,
       },
       annotations: [
         { id: "p1", surface: "dom", target: `Home ${xss} (before)`, status: "open", xPct: 10, yPct: 20, comment: `Before ${xss}` },
@@ -824,6 +962,7 @@ describe("UI renderers — walkthrough, plan, tray, diff, visual", () => {
     });
     assert.equal(shellEl.hidden, false);
     assert.equal(srcAssignments, 1);
+    assert.match(staticEl.innerHTML, /from R1/);
     assert.equal(iframeEl.src, "http://127.0.0.1:41234");
     assert.equal(iframeEl.style.width, "375px");
     assert.equal(authBannerEl.hidden, false);

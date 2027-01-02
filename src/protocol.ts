@@ -45,6 +45,7 @@ export interface ReviewSummary {
   changes: WalkthroughChange[];
   risks: string[];
   nextAction?: string;
+  capturedInRound?: number;
 }
 
 export interface DomAnchor {
@@ -110,14 +111,32 @@ export interface RoundFileDelta {
   removedLines: number;
 }
 
+export interface RoundDeltaLine {
+  kind: "add" | "del" | "context" | "hunk";
+  text: string;
+  oldLine?: number;
+  newLine?: number;
+  note?: string;
+}
+
+export interface RoundFileDeltaPreview extends RoundFileDelta {
+  patchDelta: string;
+  deltaLines?: RoundDeltaLine[];
+  deltaTruncated?: boolean;
+  deltaAddedLines?: number;
+  deltaRemovedLines?: number;
+}
+
 export interface RoundDelta {
   fromRound: number;
   filesChangedSinceLastRound: RoundFileDelta[];
+  fileDeltaPreviews?: RoundFileDeltaPreview[];
   resolvedCount: number;
   disputedCount: number;
   reopenedCount: number;
   newAnnotationCount: number;
   carriedOverAnnotationIds: string[];
+  resolutionWarnings?: string[];
   /** Populated when the previous round's diff patch exceeded the storage cap (not currently surfaced in the UI). */
   previousPatchTruncated?: boolean;
 }
@@ -128,6 +147,8 @@ export interface VisualArtifact {
   afterUrl?: string;
   beforeHash?: string;
   afterHash?: string;
+  beforeRound?: number;
+  afterRound?: number;
   appUrl?: string;
   proxyUrl?: string;
   proxyError?: string;
@@ -219,6 +240,7 @@ export interface ReviewRound {
   decision?: DecisionKind;
   notes?: string;
   resolutions: AnnotationResolution[];
+  resolutionWarnings?: string[];
   deltaFromPrevious?: RoundDelta;
 }
 
@@ -280,12 +302,16 @@ export interface ReviewSessionSnapshot {
   visual: VisualArtifact | null;
   annotations: ReviewAnnotation[];
   resolutions: Record<string, AnnotationResolution>;
+  resolutionWarnings?: string[];
   answers: Record<string, ReviewAnswer>;
   notes: string;
   phase: SessionPhase;
   lastDecision: ReviewDecision | null;
+  agentListening?: boolean;
+  lastSubmittedToAgent?: boolean;
   activeSessions: SessionListItem[];
   isHistorical?: boolean;
+  planFromSnapshot?: boolean;
   updatedAt: string;
 }
 
@@ -299,7 +325,8 @@ export type SessionEvent =
   | { type: "resolution_updated"; resolution: AnnotationResolution; annotation?: ReviewAnnotation }
   | { type: "answer_updated"; answer: ReviewAnswer }
   | { type: "focus_annotation"; id: string; surface?: ReviewSurface; route?: string }
-  | { type: "submitted"; decision: ReviewDecision; phase: SessionPhase }
+  | { type: "submitted"; decision: ReviewDecision; phase: SessionPhase; agentListening?: boolean }
+  | { type: "waiter_changed"; agentListening: boolean }
   | { type: "reset"; session: ReviewSessionSnapshot }
   | { type: "sessions_changed"; activeSessions: SessionListItem[] }
   | { type: "closed"; sessionId?: string };

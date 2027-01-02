@@ -109,16 +109,29 @@ export function reduceSseEvent(currentState, evt, { viewingRound = null } = {}) 
 
   if (evt.type === "submitted") {
     if (!currentState) return { state: currentState, effects: { render: "none" } };
+    const delivered = evt.agentListening !== false;
     return {
       state: {
         ...currentState,
         lastDecision: evt.decision,
         phase: evt.phase ?? currentState.phase,
+        lastSubmittedToAgent: evt.agentListening,
       },
       effects: {
         render: "trayAndHeader",
-        announce: `Round ${evt.decision.roundNumber} submitted: ${evt.decision.decision}`,
+        announce:
+          evt.decision.decision === "annotated" && !delivered
+            ? `Round ${evt.decision.roundNumber} feedback saved. No agent is listening.`
+            : `Round ${evt.decision.roundNumber} submitted: ${evt.decision.decision}`,
       },
+    };
+  }
+
+  if (evt.type === "waiter_changed") {
+    if (!currentState) return { state: currentState, effects: { render: "none" } };
+    return {
+      state: { ...currentState, agentListening: Boolean(evt.agentListening) },
+      effects: { render: "trayAndHeader" },
     };
   }
 

@@ -157,18 +157,25 @@ export function updateRelayStepper(state) {
   const el = document.getElementById("relay-stepper");
   if (!el || !state) return;
   const r = state.roundNumber ?? 1;
-  const isWorking = state.phase === "working";
+  const isWorking = state.phase === "working" && state.lastSubmittedToAgent !== false;
+  const isSaved = state.phase === "working" && state.lastSubmittedToAgent === false;
   const isApproved = state.phase === "approved";
   const isDismissed = state.phase === "dismissed";
 
-  const reviewCls = isWorking || isApproved || isDismissed ? "relay-step done" : "relay-step active";
-  const agentCls = isWorking ? "relay-step active-warn" : isApproved ? "relay-step done" : "relay-step";
-  const doneCls = isApproved ? "relay-step done" : isDismissed ? "relay-step" : "relay-step";
+  const reviewCls =
+    isWorking || isSaved || isApproved || isDismissed ? "relay-step done" : "relay-step active";
+  const agentCls = isWorking
+    ? "relay-step active-warn"
+    : isApproved
+      ? "relay-step done"
+      : "relay-step";
+  const doneCls = isApproved ? "relay-step done" : "relay-step";
+  const agentLabel = isSaved ? "Copy Prompt" : "Agent";
 
   el.innerHTML = `
     <span class="${reviewCls}">R${r} Review</span>
     <span class="relay-sep" aria-hidden="true"></span>
-    <span class="${agentCls}">${isWorking ? '<span class="pulse-dot" aria-hidden="true"></span>' : ""}Agent</span>
+    <span class="${agentCls}">${isWorking ? '<span class="pulse-dot" aria-hidden="true"></span>' : ""}${agentLabel}</span>
     <span class="relay-sep" aria-hidden="true"></span>
     <span class="${doneCls}">${isDismissed ? "Stopped" : "Done"}</span>`;
 }

@@ -46,11 +46,15 @@ export interface StoredSessionRecord {
   afterAssetName?: string;
   beforeHash?: string;
   afterHash?: string;
+  beforeRound?: number;
+  afterRound?: number;
   beforeLabel?: string;
   afterLabel?: string;
   liveMode?: "iframe" | "tab" | "snippet";
   insecureLocalhost?: boolean;
   summaryOverride?: ReviewSummary | null;
+  summaryRound?: number;
+  unknownResolutionIds?: string[];
   phase?: SessionPhase;
   lastDecision?: ReviewDecision | null;
   currentRound: number;
@@ -151,7 +155,12 @@ export class SessionStore {
     return out;
   }
 
-  saveRound(sessionId: string, round: ReviewRound, rawPatch?: string): { patchTruncated: boolean } {
+  saveRound(
+    sessionId: string,
+    round: ReviewRound,
+    rawPatch?: string,
+    planMarkdown?: string,
+  ): { patchTruncated: boolean } {
     const dir = this.roundsDir(sessionId);
     let patchTruncated = Boolean(round.patchTruncated);
     if (rawPatch !== undefined) {
@@ -163,10 +172,25 @@ export class SessionStore {
       const patchPath = confinePath(dir, `round-${round.roundNumber}.patch`);
       atomicWriteFileSync(patchPath, sliced);
     }
+    if (planMarkdown !== undefined) {
+      const planPath = confinePath(dir, `round-${round.roundNumber}.plan.md`);
+      atomicWriteFileSync(planPath, planMarkdown);
+    }
     round.patchTruncated = patchTruncated;
     const jsonPath = confinePath(dir, `round-${round.roundNumber}.json`);
     atomicWriteFileSync(jsonPath, JSON.stringify(round, null, 2));
     return { patchTruncated };
+  }
+
+  loadRoundPlan(sessionId: string, roundNumber: number): string | null {
+    if (!Number.isInteger(roundNumber) || roundNumber < 1) return null;
+    const path = confinePath(this.roundsDir(sessionId), `round-${roundNumber}.plan.md`);
+    if (!existsSync(path)) return null;
+    try {
+      return readFileSync(path, "utf8");
+    } catch {
+      return null;
+    }
   }
 
   loadRound(sessionId: string, roundNumber: number): ReviewRound | null {

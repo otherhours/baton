@@ -1,6 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { extname } from "node:path";
-import { computeRoundFileDeltas, loadDiff, type LoadedDiff } from "../git.ts";
+import {
+  computeRoundFileDeltaPreviews,
+  computeRoundFileDeltas,
+  loadDiff,
+  type LoadedDiff,
+} from "../git.ts";
 import { parsePlan, parseUnifiedDiff } from "../parsePlan.ts";
 import {
   isOpenStatus,
@@ -13,8 +18,39 @@ import {
 import { buildInspectorSnippetUrl } from "../proxy.ts";
 import { confineRealPath, isSafeHttpUrl } from "../security.ts";
 import { ALLOWED_IMAGE_MIME } from "../store.ts";
-import { deriveSummaryFromDiff } from "../summary.ts";
+import { deriveSummaryFromDiff, findMissingResolutionIds } from "../summary.ts";
 import type { SessionContext, SessionHost } from "./types.ts";
+
+export function computeResolutionWarnings(
+  ctx: SessionContext,
+  extraProvidedIds?: Set<string>,
+): string[] {
+  const warnings: string[] = [];
+  if (ctx.unknownResolutionIds.length > 0) {
+    warnings.push(
+      `Ignored unknown annotation ID(s): ${ctx.unknownResolutionIds.join(", ")}`,
+    );
+  }
+  if (ctx.record.currentRound > 1) {
+    const providedIds = new Set<string>(extraProvidedIds ?? []);
+    for (const res of Object.values(ctx.record.resolutions)) {
+      if (res.resolvedInRound === ctx.record.currentRound) {
+        providedIds.add(res.annotationId);
+      }
+    }
+    const missingIds = findMissingResolutionIds(
+      ctx.record.annotations,
+      ctx.record.currentRound,
+      providedIds,
+    );
+    if (missingIds.length > 0) {
+      warnings.push(
+        `Missing verdict(s) for open carried-over annotation ID(s): ${missingIds.join(", ")}`,
+      );
+    }
+  }
+  return warnings;
+}
 
 export function loadPlanContent(
   ctx: SessionContext,
@@ -63,6 +99,8 @@ export function buildVisualArtifact(
       : undefined,
     beforeHash: ctx.beforeHash,
     afterHash: ctx.afterHash,
+    beforeRound: ctx.beforeRound,
+    afterRound: ctx.afterRound,
     appUrl: ctx.appUrl,
     proxyUrl: ctx.proxyUrl,
     proxyError: ctx.proxyError,
@@ -129,15 +167,18 @@ export function computeDeltaFromPrevious(
   if (!prevRound) return null;
   const prevPatch = host.store.loadRoundPatch(ctx.record.sessionId, prevRoundNum);
   const filesChangedSinceLastRound = computeRoundFileDeltas(prevPatch, diff.files);
+  const fileDeltaPreviews = computeRoundFileDeltaPreviews(prevPatch, diff.files);
   const roundResolutions = Object.values(ctx.record.resolutions).filter(
     (r) => r.resolvedInRound === ctx.record.currentRound,
   );
   const carriedOver = ctx.record.annotations.filter(
     (a) => a.roundCreated < ctx.record.currentRound && isOpenStatus(a.status),
   );
+  const resolutionWarnings = computeResolutionWarnings(ctx);
   return {
     fromRound: prevRoundNum,
     filesChangedSinceLastRound,
+    fileDeltaPreviews,
     resolvedCount: roundResolutions.filter((r) => r.verdict === "fixed").length,
     disputedCount: roundResolutions.filter((r) => r.verdict === "disputed").length,
     reopenedCount: ctx.record.annotations.filter(
@@ -150,6 +191,7 @@ export function computeDeltaFromPrevious(
       (a) => a.roundCreated === ctx.record.currentRound,
     ).length,
     carriedOverAnnotationIds: carriedOver.map((a) => a.id),
+    resolutionWarnings: resolutionWarnings.length > 0 ? resolutionWarnings : undefined,
     previousPatchTruncated: prevRound.patchTruncated,
   };
 }
@@ -162,7 +204,11 @@ export async function buildSnapshot(
   if (roundOverride && roundOverride !== ctx.record.currentRound) {
     const historical = host.store.loadRound(ctx.record.sessionId, roundOverride);
     if (historical) {
-      const histPlanLoaded = loadPlanContent(ctx, historical.planPath);
+      const snapPlan = host.store.loadRoundPlan(ctx.record.sessionId, historical.roundNumber);
+      const histPlanLoaded =
+        snapPlan !== null
+          ? { markdown: snapPlan }
+          : loadPlanContent(ctx, historical.planPath);
       const histParsedPlan = parsePlan(histPlanLoaded.markdown);
       resolveQuestionImages(ctx, histParsedPlan.questions);
       const histPatch = host.store.loadRoundPatch(ctx.record.sessionId, historical.roundNumber);
@@ -172,6 +218,22 @@ export async function buildSnapshot(
           histResolutions[id] = res;
         }
       }
+      const histDelta =
+        historical.deltaFromPrevious && !historical.deltaFromPrevious.fileDeltaPreviews
+          ? (() => {
+              const prevPatch =
+                historical.roundNumber > 1
+                  ? host.store.loadRoundPatch(ctx.record.sessionId, historical.roundNumber - 1)
+                  : "";
+              return {
+                ...historical.deltaFromPrevious,
+                fileDeltaPreviews: computeRoundFileDeltaPreviews(
+                  prevPatch,
+                  parseUnifiedDiff(histPatch),
+                ),
+              };
+            })()
+          : historical.deltaFromPrevious ?? null;
       return {
         schemaVersion: 2,
         sessionId: ctx.record.sessionId,
@@ -179,7 +241,7 @@ export async function buildSnapshot(
         roundNumber: historical.roundNumber,
         rounds: listRoundItems(host, ctx),
         summary: historical.summary,
-        deltaFromPrevious: historical.deltaFromPrevious ?? null,
+        deltaFromPrevious: histDelta,
         planPath: historical.planPath,
         planMarkdown: histPlanLoaded.markdown,
         planSegments: histParsedPlan.segments,
@@ -191,12 +253,14 @@ export async function buildSnapshot(
         visual: historical.visual,
         annotations: ctx.record.annotations.filter((a) => a.roundCreated <= historical.roundNumber),
         resolutions: histResolutions,
+        resolutionWarnings: historical.resolutionWarnings,
         answers: ctx.record.draft.answers,
         notes: historical.notes ?? "",
         phase: ctx.phase,
         lastDecision: ctx.lastDecision,
         activeSessions: host.buildSessionList(),
         isHistorical: true,
+        planFromSnapshot: snapPlan !== null,
         updatedAt: ctx.record.updatedAt,
       };
     }
@@ -209,12 +273,16 @@ export async function buildSnapshot(
   ctx.lastDiff = diff;
   const visual = buildVisualArtifact(host, ctx);
 
-  const summary =
-    ctx.summaryOverride ??
-    deriveSummaryFromDiff(diff.files, diff.resolvedBaseRef, parsedPlan.questions, visual);
+  const summary = ctx.summaryOverride
+    ? { ...ctx.summaryOverride, capturedInRound: ctx.summaryRound ?? ctx.summaryOverride.capturedInRound }
+    : {
+        ...deriveSummaryFromDiff(diff.files, diff.resolvedBaseRef, parsedPlan.questions, visual),
+        capturedInRound: ctx.record.currentRound,
+      };
 
   const deltaFromPrevious = computeDeltaFromPrevious(host, ctx, diff);
   ctx.currentDelta = deltaFromPrevious;
+  const resolutionWarnings = computeResolutionWarnings(ctx);
 
   return {
     schemaVersion: 2,
@@ -238,10 +306,13 @@ export async function buildSnapshot(
     visual,
     annotations: ctx.record.annotations,
     resolutions: ctx.record.resolutions,
+    resolutionWarnings: resolutionWarnings.length > 0 ? resolutionWarnings : undefined,
     answers: ctx.record.draft.answers,
     notes: ctx.record.draft.notes,
     phase: ctx.phase,
     lastDecision: ctx.lastDecision,
+    agentListening: ctx.waiters.size > 0,
+    lastSubmittedToAgent: ctx.lastSubmittedToAgent,
     activeSessions: host.buildSessionList(),
     isHistorical: false,
     updatedAt: ctx.record.updatedAt,

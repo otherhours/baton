@@ -20,7 +20,87 @@ export function createInitialUiState(boot = {}) {
     didAutoSelect: false,
     annCursor: -1,
     fileCursor: -1,
+    expandedDeltaFiles: new Set(),
+    diffSelection: null,
   };
+}
+
+export function buildDiffRangeComposer(file, idxA, idxB) {
+  if (!file || !Array.isArray(file.lines)) return null;
+  const lo = Math.max(0, Math.min(idxA, idxB));
+  const hi = Math.min(file.lines.length - 1, Math.max(idxA, idxB));
+  const selectedLines = [];
+  for (let i = lo; i <= hi; i += 1) {
+    const line = file.lines[i];
+    if (line && line.kind !== "hunk") {
+      selectedLines.push(line);
+    }
+  }
+  if (selectedLines.length === 0) return null;
+
+  const allDel = selectedLines.every((l) => l.kind === "del");
+  const side = allDel ? "old" : "new";
+  const nums = selectedLines
+    .map((l) => (side === "old" ? l.oldLine : (l.newLine ?? l.oldLine)))
+    .filter((n) => typeof n === "number" && Number.isInteger(n));
+  const startNum = nums.length > 0 ? nums[0] : undefined;
+  const endNum = nums.length > 0 ? nums[nums.length - 1] : undefined;
+  const isRange = startNum !== undefined && endNum !== undefined && startNum !== endNum;
+  const anchor = isRange
+    ? `lines ${Math.min(startNum, endNum)}-${Math.max(startNum, endNum)}`
+    : startNum !== undefined
+      ? `line ${startNum}`
+      : `lines ${lo + 1}-${hi + 1}`;
+  const diffLineStart =
+    startNum !== undefined && endNum !== undefined ? Math.min(startNum, endNum) : startNum;
+  const diffLineEnd = isRange ? Math.max(startNum, endNum) : undefined;
+  const diffLineText = selectedLines
+    .map((l) => l.text)
+    .join("\n")
+    .slice(0, 300);
+
+  return {
+    surface: "diff",
+    target: file.path,
+    anchor,
+    side,
+    diffLineStart,
+    ...(diffLineEnd !== undefined ? { diffLineEnd } : {}),
+    ...(diffLineText ? { diffLineText } : {}),
+    source: "webview",
+    rangeStartIdx: lo,
+    rangeEndIdx: hi,
+    rangeAnchorRowIdx: hi,
+  };
+}
+
+export function isRowInDiffRange(selection, filePath, rowIdx) {
+  if (!selection || selection.target !== filePath) return false;
+  const lo = Math.min(selection.rangeStartIdx, selection.rangeEndIdx);
+  const hi = Math.max(selection.rangeStartIdx, selection.rangeEndIdx);
+  return rowIdx >= lo && rowIdx <= hi;
+}
+
+export function computeDomPinNumbers(annotations) {
+  const map = new Map();
+  let n = 0;
+  for (const ann of annotations ?? []) {
+    if (ann?.surface === "dom" && ann.id && !map.has(ann.id)) {
+      n += 1;
+      map.set(ann.id, n);
+    }
+  }
+  return map;
+}
+
+export function parseEvidenceDiffRef(ref) {
+  const raw = String(ref ?? "").trim();
+  if (!raw) return null;
+  const match = raw.match(/^(.+?):(\d+)(?:-\d+)?$/);
+  if (match) {
+    return { file: match[1].trim(), line: Number.parseInt(match[2], 10) };
+  }
+  return { file: raw, line: null };
 }
 
 export function isReadOnly(state, viewingRound) {
@@ -120,6 +200,8 @@ export function buildRenderContext(ui, state, renderComposerFn, iframeTimedOut =
     sliderPct: ui.sliderPct,
     editingAnnId: ui.editingAnnId,
     diffScope: ui.diffScope,
+    expandedDeltaFiles: ui.expandedDeltaFiles,
+    diffSelection: ui.diffSelection,
     trayFilter: ui.trayFilter,
     showOutput: ui.showOutput,
     outputMode: ui.outputMode,
@@ -139,4 +221,6 @@ export function resetUiStateForSessionSwitch(ui) {
   ui.didAutoSelect = false;
   ui.annCursor = -1;
   ui.fileCursor = -1;
+  ui.expandedDeltaFiles?.clear?.();
+  ui.diffSelection = null;
 }

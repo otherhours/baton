@@ -367,8 +367,9 @@ describe("baton server v2", () => {
       const patchPath = join(dataDir, "sessions", "persist-test", "rounds", "round-1.patch");
       const r1Hash = createHash("sha256").update(readFileSync(patchPath)).digest("hex");
 
-      // Edit repo after R1 submit, then hit GET (must NOT overwrite round-1.patch)
+      // Edit repo and plan.md after R1 submit, then hit GET (must NOT overwrite round-1.patch or round-1.plan.md)
       writeFileSync(join(repo, "app.ts"), "export const color = 'purple';\n");
+      writeFileSync(join(repo, "plan.md"), "# Plan v2 (edited after R1)\n");
       await fetch(`${base}/api/sessions/persist-test`);
       const afterGetHash = createHash("sha256").update(readFileSync(patchPath)).digest("hex");
       assert.equal(afterGetHash, r1Hash);
@@ -403,18 +404,56 @@ describe("baton server v2", () => {
       assert.equal(r2.planPath, "plan.md");
       assert.equal(r2.summary.source, "agent");
       assert.equal(r2.summary.headline, "R1 summary");
+      assert.equal(r2.summary.capturedInRound, 1);
       assert.equal(r2.visual?.appUrl, "http://localhost:3000");
       assert.equal(r2.visual?.liveMode, "snippet");
       assert.ok(r2.visual?.beforeUrl);
+      assert.equal(r2.visual?.beforeRound, 1);
       assert.equal(r2.deltaFromPrevious?.filesChangedSinceLastRound.find((f) => f.path === "app.ts")?.status, "modified");
+      const r2AppPreview = r2.deltaFromPrevious?.fileDeltaPreviews?.find((f) => f.path === "app.ts");
+      assert.ok(r2AppPreview?.deltaLines && r2AppPreview.deltaLines.length > 0);
+      assert.ok(r2AppPreview.deltaLines.some((l) => l.kind === "del" && l.text.includes("green")));
+      assert.ok(r2AppPreview.deltaLines.some((l) => l.kind === "add" && l.text.includes("purple")));
+      // Semantic delta lines must never carry a redundant leading +/- sigil
+      assert.ok(
+        r2AppPreview.deltaLines
+          .filter((l) => l.kind === "add" || l.kind === "del")
+          .every((l) => !l.text.startsWith("+") && !l.text.startsWith("-")),
+      );
 
-      // Historical ?round=1 returns R1's saved patch + isHistorical: true and filters resolutions
+      // Historical ?round=1 returns R1's saved patch + snapshotted plan.md + isHistorical: true and filters resolutions
       const hist = (await (await fetch(`${base}/api/sessions/persist-test?round=1`)).json()) as ReviewSessionSnapshot;
       assert.equal(hist.isHistorical, true);
+      assert.equal(hist.planFromSnapshot, true);
+      assert.match(hist.planMarkdown, /# Plan/);
+      assert.doesNotMatch(hist.planMarkdown, /edited after R1/);
       assert.equal(hist.roundNumber, 1);
       assert.match(JSON.stringify(hist.diffFiles), /green/);
       assert.doesNotMatch(JSON.stringify(hist.diffFiles), /purple/);
       assert.equal(Object.keys(hist.resolutions).length, 0);
+
+      // Round 3 without resolutions still surfaces missing-verdict warnings for open carried-over annotations
+      const openAnn = (await (
+        await fetch(`${base}/api/sessions/persist-test/annotations`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            surface: "diff",
+            target: "app.ts",
+            anchor: "line 1",
+            comment: "Check purple",
+          }),
+        })
+      ).json()) as { id: string };
+      const r3 = (await (
+        await fetch(`${base}/api/sessions/persist-test/rounds`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ repoRoot: repo, startNewRound: true }),
+        })
+      ).json()) as ReviewSessionSnapshot & { resolutionWarnings?: string[] };
+      assert.equal(r3.roundNumber, 3);
+      assert.ok(r3.resolutionWarnings?.some((w) => w.includes(openAnn.id)));
 
       // GET /rounds/2 exposes deltaPreviews without double --/++ prefix
       const round2Detail = (await (await fetch(`${base}/api/sessions/persist-test/rounds/2`)).json()) as {

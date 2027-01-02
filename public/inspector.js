@@ -40,8 +40,10 @@
   let inspectMode = false;
   let showPins = true;
   let annotations = [];
+  let resolutions = {};
   let hoveredEl = null;
   let selectedEl = null;
+  let activePinAnnId = null;
   let rafPending = false;
   let popoverOpen = false;
   let activePulseTimer = null;
@@ -198,6 +200,47 @@
         cursor: pointer;
       }
       .pop-actions button.save { background: #c44522; border-color: #c44522; color: #fff; }
+      .pop-actions button.accept { background: #166534; border-color: #166534; color: #fff; }
+      .pop-actions button.danger { color: #b91c1c; border-color: #fecaca; background: #fff; }
+      .pin-pop-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        margin-bottom: 6px;
+      }
+      .pin-pop-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 18px;
+        height: 18px;
+        padding: 0 5px;
+        border-radius: 999px;
+        background: #c44522;
+        color: #fff;
+        font-size: 10.5px;
+        font-weight: 700;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      .pin-pop-comment {
+        font-size: 12.5px;
+        line-height: 1.4;
+        color: #111827;
+        margin-bottom: 6px;
+        word-break: break-word;
+      }
+      .pin-pop-verdict {
+        font-size: 11.5px;
+        line-height: 1.35;
+        color: #1f2937;
+        background: #f3f4f6;
+        border: 1px solid #e5e7eb;
+        border-radius: 6px;
+        padding: 6px 8px;
+        margin-bottom: 6px;
+        word-break: break-word;
+      }
       .pins-layer { position: fixed; inset: 0; pointer-events: none; z-index: 1; }
     </style>
     <div class="pins-layer" id="pins-layer"></div>
@@ -211,6 +254,28 @@
       <div class="pop-actions">
         <button type="button" id="pop-cancel">Cancel</button>
         <button type="button" class="save" id="pop-save">Save Pin</button>
+      </div>
+    </div>
+    <div class="popover" id="pin-popover">
+      <div class="pin-pop-head">
+        <span class="pop-meta" id="pin-pop-head" style="margin:0"></span>
+        <button type="button" id="pin-pop-close" title="Close" style="all:unset;cursor:pointer;font-size:13px;padding:0 4px;color:#4b5563">×</button>
+      </div>
+      <div class="pin-pop-comment" id="pin-pop-comment"></div>
+      <div id="pin-pop-edit-wrap" hidden>
+        <textarea id="pin-pop-edit-text" placeholder="Edit pin comment..."></textarea>
+        <div class="pop-actions">
+          <button type="button" id="pin-pop-cancel-edit">Cancel</button>
+          <button type="button" class="save" id="pin-pop-save-edit">Save</button>
+        </div>
+      </div>
+      <div class="pin-pop-verdict" id="pin-pop-verdict" hidden></div>
+      <div class="pop-error" id="pin-pop-error" hidden></div>
+      <div class="pop-actions" id="pin-pop-actions" style="flex-wrap:wrap;justify-content:flex-start">
+        <button type="button" class="accept" id="pin-pop-accept">Accept fix</button>
+        <button type="button" id="pin-pop-reopen">Re-open</button>
+        <button type="button" id="pin-pop-edit">Edit</button>
+        <button type="button" class="danger" id="pin-pop-remove">Remove</button>
       </div>
     </div>
     <div class="pill" id="pill">
@@ -231,6 +296,21 @@
   const popMetaEl = shadow.getElementById("pop-meta");
   const popTextEl = shadow.getElementById("pop-text");
   const popErrorEl = shadow.getElementById("pop-error");
+  const pinPopoverEl = shadow.getElementById("pin-popover");
+  const pinPopHeadEl = shadow.getElementById("pin-pop-head");
+  const pinPopCommentEl = shadow.getElementById("pin-pop-comment");
+  const pinPopVerdictEl = shadow.getElementById("pin-pop-verdict");
+  const pinPopEditWrapEl = shadow.getElementById("pin-pop-edit-wrap");
+  const pinPopEditTextEl = shadow.getElementById("pin-pop-edit-text");
+  const pinPopErrorEl = shadow.getElementById("pin-pop-error");
+  const pinPopActionsEl = shadow.getElementById("pin-pop-actions");
+  const pinPopAcceptBtn = shadow.getElementById("pin-pop-accept");
+  const pinPopReopenBtn = shadow.getElementById("pin-pop-reopen");
+  const pinPopEditBtn = shadow.getElementById("pin-pop-edit");
+  const pinPopSaveEditBtn = shadow.getElementById("pin-pop-save-edit");
+  const pinPopCancelEditBtn = shadow.getElementById("pin-pop-cancel-edit");
+  const pinPopRemoveBtn = shadow.getElementById("pin-pop-remove");
+  const pinPopCloseBtn = shadow.getElementById("pin-pop-close");
   const pinsLayer = shadow.getElementById("pins-layer");
   const btnInspect = shadow.getElementById("btn-inspect");
   const btnPins = shadow.getElementById("btn-pins");
@@ -519,7 +599,20 @@
     }
   }
 
+  function computeDomPinNumbers(list) {
+    const map = new Map();
+    let n = 0;
+    for (const ann of list || []) {
+      if (ann && ann.surface === "dom" && ann.id && !map.has(ann.id)) {
+        n += 1;
+        map.set(ann.id, n);
+      }
+    }
+    return map;
+  }
+
   function renderPins() {
+    const pinNumbers = computeDomPinNumbers(annotations);
     const domAnns = annotations.filter((a) => a.surface === "dom" && a.dom);
     btnPins.textContent = `Pins (${domAnns.length})`;
     pinsLayer.innerHTML = "";
@@ -557,10 +650,11 @@
       ) {
         return;
       }
+      const pinNum = pinNumbers.get(ann.id) || idx + 1;
       const pin = document.createElement("button");
       pin.type = "button";
       pin.className = `pin ${ann.status || "open"}`;
-      pin.textContent = String(idx + 1);
+      pin.textContent = String(pinNum);
       pin.title = samePathname
         ? `${ann.anchor}: ${ann.comment} (matched pathname; query changed)`
         : `${ann.anchor}: ${ann.comment}`;
@@ -570,6 +664,7 @@
         e.preventDefault();
         e.stopPropagation();
         pulseElement(el);
+        openPinPopover(ann, el, pinNum);
       });
       pinsLayer.appendChild(pin);
     });
@@ -605,7 +700,62 @@
     setTimeout(show, 250);
   }
 
+  function closePinPopover() {
+    activePinAnnId = null;
+    pinPopoverEl.style.display = "none";
+    pinPopErrorEl.hidden = true;
+    pinPopErrorEl.textContent = "";
+    pinPopEditWrapEl.hidden = true;
+    pinPopCommentEl.hidden = false;
+    pinPopActionsEl.hidden = false;
+  }
+
+  function renderPinPopoverContent(ann, pinNum) {
+    pinPopHeadEl.textContent = `#${pinNum} · ${ann.anchor} [${ann.status || "open"}]`;
+    pinPopCommentEl.textContent = ann.comment || "";
+    const res = resolutions[ann.id];
+    if (res) {
+      pinPopVerdictEl.textContent = `${res.verdict} (R${res.resolvedInRound}): ${res.explanation}`;
+      pinPopVerdictEl.hidden = false;
+    } else {
+      pinPopVerdictEl.hidden = true;
+      pinPopVerdictEl.textContent = "";
+    }
+    pinPopAcceptBtn.hidden = ann.status === "accepted";
+    pinPopReopenBtn.hidden = ann.status === "reopened";
+  }
+
+  function openPinPopover(ann, el, pinNum) {
+    if (!ann) return;
+    closePopover();
+    activePinAnnId = ann.id;
+    renderPinPopoverContent(ann, pinNum);
+    pinPopErrorEl.hidden = true;
+    pinPopErrorEl.textContent = "";
+    pinPopEditWrapEl.hidden = true;
+    pinPopCommentEl.hidden = false;
+    pinPopActionsEl.hidden = false;
+    const rect = el.getBoundingClientRect();
+    const top = rect.bottom + 8 + 180 > window.innerHeight ? Math.max(12, rect.top - 180) : rect.bottom + 8;
+    const left = Math.max(12, Math.min(window.innerWidth - 316, rect.left));
+    pinPopoverEl.style.top = `${top}px`;
+    pinPopoverEl.style.left = `${left}px`;
+    pinPopoverEl.style.display = "block";
+  }
+
+  function refreshActivePinPopover() {
+    if (!activePinAnnId) return;
+    const ann = annotations.find((a) => a.id === activePinAnnId);
+    if (!ann) {
+      closePinPopover();
+      return;
+    }
+    const pinNum = computeDomPinNumbers(annotations).get(ann.id) || 1;
+    renderPinPopoverContent(ann, pinNum);
+  }
+
   function openPopoverFor(el) {
+    closePinPopover();
     selectedEl = el;
     popoverOpen = true;
     const anchor = captureDomAnchor(el);
@@ -703,7 +853,8 @@
       return;
     }
     if (e.key === "Escape") {
-      if (popoverOpen) closePopover();
+      if (activePinAnnId) closePinPopover();
+      else if (popoverOpen) closePopover();
       else if (inspectMode) setInspectMode(false);
     }
   });
@@ -786,6 +937,133 @@
     e.stopPropagation();
   });
 
+  async function mutatePin(label, method, path, body) {
+    pinPopErrorEl.hidden = true;
+    pinPopErrorEl.textContent = "";
+    try {
+      const res = await fetch(`${apiBase}${path}`, {
+        method,
+        headers: {
+          "content-type": "application/json",
+          "x-baton-token": token,
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const text = await res.text();
+          if (text) {
+            detail = text.slice(0, 160);
+            try {
+              const parsed = JSON.parse(text);
+              if (parsed && parsed.error) detail = String(parsed.error);
+            } catch {}
+          }
+        } catch {}
+        pinPopErrorEl.textContent = `Could not ${label}: ${detail}`;
+        pinPopErrorEl.hidden = false;
+        return null;
+      }
+      return await res.text();
+    } catch (err) {
+      pinPopErrorEl.textContent = `Could not ${label}: ${err instanceof Error ? err.message : "Network error"}`;
+      pinPopErrorEl.hidden = false;
+      return null;
+    }
+  }
+
+  pinPopCloseBtn.addEventListener("click", () => closePinPopover());
+
+  pinPopAcceptBtn.addEventListener("click", async () => {
+    if (!activePinAnnId) return;
+    const id = activePinAnnId;
+    const ok = await mutatePin("accept pin", "PATCH", `/annotations/${encodeURIComponent(id)}`, {
+      status: "accepted",
+    });
+    if (ok !== null) {
+      const ann = annotations.find((a) => a.id === id);
+      if (ann) ann.status = "accepted";
+      refreshActivePinPopover();
+      scheduleRenderPins();
+    }
+  });
+
+  pinPopReopenBtn.addEventListener("click", async () => {
+    if (!activePinAnnId) return;
+    const id = activePinAnnId;
+    const ok = await mutatePin("re-open pin", "PATCH", `/annotations/${encodeURIComponent(id)}`, {
+      status: "reopened",
+    });
+    if (ok !== null) {
+      const ann = annotations.find((a) => a.id === id);
+      if (ann) ann.status = "reopened";
+      refreshActivePinPopover();
+      scheduleRenderPins();
+    }
+  });
+
+  pinPopEditBtn.addEventListener("click", () => {
+    const ann = annotations.find((a) => a.id === activePinAnnId);
+    if (!ann) return;
+    pinPopEditTextEl.value = ann.comment || "";
+    pinPopCommentEl.hidden = true;
+    pinPopActionsEl.hidden = true;
+    pinPopEditWrapEl.hidden = false;
+    pinPopEditTextEl.focus();
+  });
+
+  pinPopCancelEditBtn.addEventListener("click", () => {
+    pinPopEditWrapEl.hidden = true;
+    pinPopCommentEl.hidden = false;
+    pinPopActionsEl.hidden = false;
+  });
+
+  pinPopSaveEditBtn.addEventListener("click", async () => {
+    if (!activePinAnnId) return;
+    const nextComment = pinPopEditTextEl.value.trim();
+    if (!nextComment) return;
+    const id = activePinAnnId;
+    const ok = await mutatePin("update pin", "PATCH", `/annotations/${encodeURIComponent(id)}`, {
+      comment: nextComment,
+    });
+    if (ok !== null) {
+      const ann = annotations.find((a) => a.id === id);
+      if (ann) ann.comment = nextComment;
+      pinPopEditWrapEl.hidden = true;
+      pinPopCommentEl.hidden = false;
+      pinPopActionsEl.hidden = false;
+      refreshActivePinPopover();
+      scheduleRenderPins();
+    }
+  });
+
+  pinPopRemoveBtn.addEventListener("click", async () => {
+    if (!activePinAnnId) return;
+    const id = activePinAnnId;
+    const ok = await mutatePin("remove pin", "DELETE", `/annotations/${encodeURIComponent(id)}`);
+    if (ok !== null) {
+      annotations = annotations.filter((a) => a.id !== id);
+      delete resolutions[id];
+      closePinPopover();
+      scheduleRenderPins();
+    }
+  });
+
+  pinPopoverEl.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closePinPopover();
+    } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !pinPopEditWrapEl.hidden) {
+      e.preventDefault();
+      pinPopSaveEditBtn.click();
+    }
+  });
+  pinPopoverEl.addEventListener("keyup", (e) => {
+    e.stopPropagation();
+  });
+
   shadow.getElementById("pop-cancel").addEventListener("click", () => closePopover());
 
   shadow.getElementById("pop-save").addEventListener("click", () => {
@@ -837,6 +1115,8 @@
           evt.type === "reset"
         ) {
           annotations = evt.session.annotations || [];
+          resolutions = evt.session.resolutions || {};
+          refreshActivePinPopover();
           scheduleRenderPins();
         } else if (evt.type === "annotation_added") {
           if (!annotations.some((a) => a.id === evt.annotation.id)) {
@@ -846,16 +1126,23 @@
         } else if (evt.type === "annotation_updated") {
           const idx = annotations.findIndex((a) => a.id === evt.annotation.id);
           if (idx !== -1) annotations[idx] = evt.annotation;
+          refreshActivePinPopover();
           scheduleRenderPins();
         } else if (evt.type === "resolution_updated") {
+          if (evt.resolution?.annotationId) {
+            resolutions[evt.resolution.annotationId] = evt.resolution;
+          }
           if (evt.annotation) {
             const idx = annotations.findIndex((a) => a.id === evt.annotation.id);
             if (idx !== -1) annotations[idx] = evt.annotation;
             else annotations.push(evt.annotation);
-            scheduleRenderPins();
           }
+          refreshActivePinPopover();
+          scheduleRenderPins();
         } else if (evt.type === "annotation_removed") {
           annotations = annotations.filter((a) => a.id !== evt.id);
+          delete resolutions[evt.id];
+          refreshActivePinPopover();
           scheduleRenderPins();
         } else if (evt.type === "focus_annotation") {
           const ann = annotations.find((a) => a.id === evt.id);
